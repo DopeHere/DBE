@@ -1,0 +1,11 @@
+{
+  "clientUrl": "http://26.50.232.251/",
+  "presenceUrl": "http://26.50.232.251/api/presence/discord-target",
+  "joinUrl": "http://26.50.232.251/api/presence/discord-join",
+  "playGameUrl": "https://theminesa.studio/dungeon-blitz-r",
+  "characterName": "",
+  "clientCommandMac": [],
+  "clientCommandWindows": [],
+  "clientWorkingDirectoryMac": "",
+  "clientWorkingDirectoryWindows": ""
+}

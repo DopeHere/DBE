@@ -1,0 +1,2655 @@
+import { Client, clearKeepTutorialTimers } from '../core/Client';
+import { BitReader } from '../network/protocol/bitReader';
+import { GlobalState } from '../core/GlobalState';
+import { BitBuffer } from '../network/protocol/bitBuffer';
+import {
+    noteDungeonRunCast,
+    noteDungeonRunDeath,
+    noteDungeonRunHit,
+    noteDungeonRunKill
+} from '../core/DungeonRunStats';
+import { LevelHandler } from './LevelHandler';
+import { EntityState, EntityTeam } from '../core/Entity';
+import { EntityHandler } from './EntityHandler';
+import { MissionHandler } from './MissionHandler';
+import { areClientsInSameParty, getClientCharacterKey, sharesRoomIds, shouldShareCombatView } from '../core/PartySync';
+import { areClientsInSameLevelScope, getClientLevelScope, getScopeLevelName } from '../core/LevelScope';
+import {
+    noteSharedDungeonHostileDestroyed,
+    noteSharedDungeonHostileState,
+    resolveSharedDungeonProgressAuthorityToken,
+    usesSharedDungeonProgress
+} from '../core/SharedDungeonProgress';
+import { EquipmentHandler } from './EquipmentHandler';
+import { GameData } from '../core/GameData';
+import { CharacterSync } from '../utils/CharacterSync';
+import { sendConsumableUpdate } from '../utils/ConsumableState';
+
+type CombatRelayOptions = {
+    includeAnchor?: boolean;
+    referencedEntityIds?: number[];
+};
+
+type ContributionSnapshot = {
+    nonce: number;
+    contributors: string[];
+};
+
+type CombatPoint = {
+    x: number;
+    y: number;
+};
+
+type PowerCastRelayInfo = {
+    sourceId: number;
+    powerId: number;
+    hasTargetEntity: boolean;
+    hasTargetPos: boolean;
+    targetPos: CombatPoint | null;
+    projectileId: number | null;
+    isPersistent: boolean;
+    comboData: {
+        isMelee: boolean;
+        id: number;
+    } | null;
+};
+
+type PowerHitRelayInfo = {
+    targetId: number;
+    sourceId: number;
+    damage: number;
+    powerId: number;
+    animOverrideId: number | null;
+    effectOverrideId: number | null;
+    isCrit: boolean;
+};
+
+type BuffTickDotInfo = {
+    targetId: number;
+    sourceId: number;
+    powerId: number;
+    damage: number;
+    rawDamage: number;
+    tailBits: number;
+};
+
+type PlayerHitResolution = {
+    appliedDamage: number;
+    killed: boolean;
+};
+
+type NpcHitResolution = {
+    entity: any | null;
+    killed: boolean;
+};
+
+export class CombatHandler {
+    private static readonly MAX_RELAY_POWER_HIT_DAMAGE = 4_000_000;
+    private static readonly FIREBRAND_THIRD_SHOT_POWER_ID = 6144;
+    private static readonly FIREBRAND_PIERCING_SHOT_POWER_ID = 6146;
+    private static readonly FIREBRAND_PIERCING_SHOT_RANGE = 800;
+    private static readonly FIREBRAND_PIERCING_SHOT_MIN_HIT_RADIUS = 35;
+    private static readonly FIREBRAND_PIERCING_HIT_DEDUPE_MS = 1_500;
+    private static readonly FIREBRAND_THIRD_SHOT_HIT_DEDUPE_MS = 300;
+    private static readonly recentFireBrandThirdShotHits = new Map<string, number>();
+    private static readonly recentFireBrandPiercingCasts = new Map<string, number>();
+
+    private static clampRelayPowerHitDamage(damage: number): number {
+        return Math.max(0, Math.min(CombatHandler.MAX_RELAY_POWER_HIT_DAMAGE, Math.round(Number(damage) || 0)));
+    }
+
+    private static tryConsumeRespawnPotion(client: Client): boolean {
+        if (!client.character) {
+            return false;
+        }
+
+        const nowMs = Date.now();
+        const lastConsumeAtMs = Math.max(0, Number((client as any).lastRespawnPotionConsumeAtMs ?? 0));
+        if (nowMs - lastConsumeAtMs <= 1_500) {
+            return true;
+        }
+
+        const candidateIds = [
+            Math.max(0, Math.round(Number(client.character.activeConsumableID ?? 0))),
+            Math.max(0, Math.round(Number(client.character.queuedConsumableID ?? 0)))
+        ];
+        const consumables = Array.isArray(client.character.consumables) ? client.character.consumables : [];
+        for (const entry of consumables) {
+            const consumableId = Math.max(0, Math.round(Number(entry?.consumableID ?? 0)));
+            if (!candidateIds.includes(consumableId)) {
+                candidateIds.push(consumableId);
+            }
+        }
+
+        for (const consumableId of candidateIds) {
+            if (consumableId <= 0) {
+                continue;
+            }
+
+            const def = GameData.CONSUMABLES.find((entry) => Number(entry?.ConsumableID ?? 0) === consumableId);
+            if (String(def?.Type ?? '') !== 'ResPotion') {
+                continue;
+            }
+
+            const entry = consumables.find((item: any) => Number(item?.consumableID ?? 0) === consumableId);
+            const count = Math.max(0, Number(entry?.count ?? 0));
+            if (!entry || count <= 0) {
+                continue;
+            }
+
+            entry.count = count - 1;
+            if (entry.count <= 0) {
+                client.character.consumables = consumables.filter((item: any) => Number(item?.consumableID ?? 0) !== consumableId);
+                if (Math.max(0, Math.round(Number(client.character.activeConsumableID ?? 0))) === consumableId) {
+                    client.character.activeConsumableID = 0;
+                }
+                if (Math.max(0, Math.round(Number(client.character.queuedConsumableID ?? 0))) === consumableId) {
+                    client.character.queuedConsumableID = 0;
+                }
+            }
+
+            sendConsumableUpdate(client, consumableId);
+            (client as any).lastRespawnPotionConsumeAtMs = nowMs;
+            return true;
+        }
+
+        return false;
+    }
+
+    private static readonly PLAYER_OUT_OF_COMBAT_REGEN_DELAY_MS = 5_000;
+    // Original CombatState.as: REGEN_INTERVAL = 500, CANREGEN_TIME = 6000 - REGEN_INTERVAL,
+    // const_1217 = 0.01 for brain/NPC entities.
+    private static readonly ORIGINAL_REGEN_INTERVAL_MS = 500;
+    private static readonly ORIGINAL_CAN_REGEN_TIME_MS = 6_000 - CombatHandler.ORIGINAL_REGEN_INTERVAL_MS;
+    private static readonly ORIGINAL_BRAIN_REGEN_RATE = 0.01;
+    private static readonly HOSTILE_OUT_OF_COMBAT_REGEN_DELAY_MS = CombatHandler.ORIGINAL_CAN_REGEN_TIME_MS;
+    private static readonly HOSTILE_OUT_OF_COMBAT_REGEN_INTERVAL_MS = CombatHandler.ORIGINAL_REGEN_INTERVAL_MS;
+    private static readonly HOSTILE_REGEN_RATE = CombatHandler.ORIGINAL_BRAIN_REGEN_RATE;
+    private static readonly POWER_HIT_CLIENT_AUTHORITY_BOSS_LEVELS = new Set([
+        'AC_Mission5',
+        'AC_Mission5Hard',
+        'JC_Mission1',
+        'JC_Mission1Hard',
+        'SRN_Mission1',
+        'SRN_Mission1Hard'
+    ]);
+    private static readonly POWER_HIT_CLIENT_AUTHORITY_BOSS_NAMES = new Set([
+        'AncientDragonBlack',
+        'AncientDragonBlackHard',
+        'AncientDragonSilver',
+        'AncientDragonSilverHard',
+        'ImperialChampion',
+        'ImperialChampionHard',
+        'LizardLord',
+        'LizardLordHard'
+    ]);
+    private static readonly HOSTILE_BASE_HITPOINTS = [
+        100, 4920, 5580, 6020, 6520, 7040, 7580, 8180, 8800, 9480, 10180, 10960, 11740, 12640, 13540, 14540,
+        15560, 16660, 17860, 19120, 20440, 21860, 23360, 24960, 26680, 28460, 30380, 32420, 34580, 36900, 39320,
+        41920, 44660, 47560, 50660, 53940, 57420, 61080, 64980, 69120, 73520, 78160, 83100, 88300, 93820, 99700,
+        105880, 112460, 119400, 126760, 134560
+    ] as const;
+    // Extracted from Game.swz power metadata: these target methods require a real target entity on the client.
+    private static readonly UNSAFE_REMOTE_DIRECT_TARGET_POWER_IDS = new Set<number>([
+        39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49,
+        362, 363, 781, 1447, 1448, 1525, 1526, 1527, 1528, 1529, 1530, 1531, 1532, 1533, 1534,
+        1535, 1536, 1537, 1538, 1539, 1540, 1541, 1542, 1543, 1544, 1545, 1546, 1547, 1548,
+        1549, 1550, 1551, 1552, 1553, 1554, 1555, 1556, 1557, 1558
+    ]);
+    private static readonly PLAYER_HITPOINTS = [
+        100, 7400, 8031, 8369, 8724, 9095, 9485, 9893, 10321, 10770, 11240, 11733, 12249, 12791,
+        13358, 13953, 14576, 15229, 15914, 16632, 17384, 18172, 18999, 19865, 20773, 21724,
+        22722, 23767, 24862, 26011, 27214, 28476, 29798, 31184, 32636, 34159, 35755, 37427,
+        39180, 41017, 42943, 44961, 47077, 49294, 51618, 54054, 56607, 59283, 62088, 65028,
+        68109, 71338, 74723, 78271, 81989, 85887
+    ] as const;
+
+    private static getEntityKey(levelName: string, entityId: number): string {
+        return `${levelName}:${entityId}`;
+    }
+
+    private static getContributionKey(levelName: string, entityId: number, nonce: number): string {
+        return `${levelName}:${entityId}:${nonce}`;
+    }
+
+    static getEntityLifeNonce(levelName: string, entityId: number): number {
+        if (!levelName || entityId <= 0) {
+            return 0;
+        }
+
+        return Number(GlobalState.entityLifeNonces.get(CombatHandler.getEntityKey(levelName, entityId)) ?? 0);
+    }
+
+    private static setEntityLifeNonce(levelName: string, entityId: number, nonce: number): void {
+        if (!levelName || entityId <= 0) {
+            return;
+        }
+
+        GlobalState.entityLifeNonces.set(CombatHandler.getEntityKey(levelName, entityId), Math.max(0, Math.floor(nonce)));
+    }
+
+    static noteEntityDestroyed(levelName: string, entityId: number): void {
+        if (!levelName || entityId <= 0) {
+            return;
+        }
+
+        const entityKey = CombatHandler.getEntityKey(levelName, entityId);
+        const nonce = CombatHandler.getEntityLifeNonce(levelName, entityId);
+        GlobalState.entityLastRewardNonces.set(entityKey, nonce);
+        CombatHandler.setEntityLifeNonce(levelName, entityId, nonce + 1);
+    }
+
+    static clearEntityRewardTracking(levelName: string, entityId: number): void {
+        if (!levelName || entityId <= 0) {
+            return;
+        }
+
+        const entityKey = CombatHandler.getEntityKey(levelName, entityId);
+        const currentNonce = CombatHandler.getEntityLifeNonce(levelName, entityId);
+        GlobalState.combatContributions.delete(CombatHandler.getContributionKey(levelName, entityId, currentNonce));
+        GlobalState.entityLastRewardNonces.delete(entityKey);
+    }
+
+    static getContributionSnapshot(levelName: string, entityId: number): ContributionSnapshot {
+        const currentNonce = CombatHandler.getEntityLifeNonce(levelName, entityId);
+        const currentKey = CombatHandler.getContributionKey(levelName, entityId, currentNonce);
+        const currentContributors = GlobalState.combatContributions.get(currentKey);
+        if (currentContributors && currentContributors.size > 0) {
+            return {
+                nonce: currentNonce,
+                contributors: Array.from(currentContributors.keys())
+            };
+        }
+
+        const lastNonce = GlobalState.entityLastRewardNonces.get(CombatHandler.getEntityKey(levelName, entityId));
+        if (lastNonce !== undefined) {
+            const lastKey = CombatHandler.getContributionKey(levelName, entityId, Number(lastNonce));
+            const previousContributors = GlobalState.combatContributions.get(lastKey);
+            if (previousContributors && previousContributors.size > 0) {
+                return {
+                    nonce: Number(lastNonce),
+                    contributors: Array.from(previousContributors.keys())
+                };
+            }
+        }
+
+        return {
+            nonce: currentNonce,
+            contributors: []
+        };
+    }
+
+    private static recordContribution(levelName: string, entityId: number, contributor: Client, damage: number): void {
+        if (!levelName || entityId <= 0 || damage <= 0) {
+            return;
+        }
+
+        const contributorKey = getClientCharacterKey(contributor);
+        if (!contributorKey) {
+            return;
+        }
+
+        const nonce = CombatHandler.getEntityLifeNonce(levelName, entityId);
+        const key = CombatHandler.getContributionKey(levelName, entityId, nonce);
+        let contributions = GlobalState.combatContributions.get(key);
+        if (!contributions) {
+            contributions = new Map<string, number>();
+            GlobalState.combatContributions.set(key, contributions);
+        }
+
+        contributions.set(contributorKey, Number(contributions.get(contributorKey) ?? 0) + Math.max(0, Math.round(damage)));
+    }
+
+    private static getBaseHpForLevel(level: number): number {
+        const maxIndex = CombatHandler.PLAYER_HITPOINTS.length - 1;
+        const clampedLevel = Math.max(1, Math.min(maxIndex, Math.floor(Number(level) || 1)));
+        return CombatHandler.PLAYER_HITPOINTS[clampedLevel];
+    }
+
+    private static getRespawnHealAmount(client: Client): number {
+        const entity = client.clientEntID > 0 ? client.entities.get(client.clientEntID) : null;
+        const levelEntity = client.clientEntID > 0
+            ? CombatHandler.resolveLevelEntity(getClientLevelScope(client), client.clientEntID)
+            : null;
+        return CombatHandler.resolvePlayerMaxHp(client, entity, levelEntity);
+    }
+
+    private static hasFreshRespawnCombatStats(client: Client, nowMs: number): boolean {
+        return !client.combatStatsDirty && nowMs - Math.max(0, client.lastCombatStatsSyncedAt) <= 1_000;
+    }
+
+    private static sendRespawnResponse(client: Client, usePotion: boolean): void {
+        const healAmount = CombatHandler.getRespawnHealAmount(client);
+
+        const bb = new BitBuffer(false);
+        bb.writeMethod24(healAmount);
+        bb.writeMethod15(usePotion);
+
+        client.sendBitBuffer(0x80, bb);
+    }
+
+    private static deferRespawnResponseForCombatStats(client: Client, usePotion: boolean, nowMs: number): void {
+        client.pendingRespawnRequest = { usePotion, requestedAt: nowMs };
+        client.combatStatsDirty = true;
+        client.allowDirtyCombatStatsRegen = false;
+        client.lastCombatStatsRefreshRequestAt = nowMs;
+        CharacterSync.requestCombatStatsRefresh(client);
+    }
+
+    static completePendingRespawnAfterCombatStats(client: Client): void {
+        const pending = client.pendingRespawnRequest;
+        if (!pending) {
+            return;
+        }
+
+        client.pendingRespawnRequest = null;
+        CombatHandler.sendRespawnResponse(client, pending.usePotion);
+    }
+
+    private static getHostileBaseHpForLevel(level: number): number {
+        const maxIndex = CombatHandler.HOSTILE_BASE_HITPOINTS.length - 1;
+        const clampedLevel = Math.max(1, Math.min(maxIndex, Math.floor(Number(level) || 1)));
+        return CombatHandler.HOSTILE_BASE_HITPOINTS[clampedLevel];
+    }
+
+    private static getBestKnownPositiveValue(...values: number[]): number {
+        let best = 0;
+        for (const rawValue of values) {
+            const value = Math.round(Number(rawValue));
+            if (Number.isFinite(value) && value > best) {
+                best = value;
+            }
+        }
+        return best;
+    }
+
+    private static resolvePlayerMaxHp(client: Client, entity: any, levelEntity: any): number {
+        const baseMaxHp = CombatHandler.getBaseHpForLevel(Number(client.character?.level ?? 1));
+        const bestKnownMaxHp = CombatHandler.getBestKnownPositiveValue(
+            Number(entity?.maxHp ?? 0),
+            Number(levelEntity?.maxHp ?? 0),
+            Number(client.authoritativeMaxHp ?? 0)
+        );
+        const bestKnownCurrentHp = CombatHandler.getBestKnownPositiveValue(
+            Number(entity?.hp ?? 0),
+            Number(levelEntity?.hp ?? 0),
+            Number(client.authoritativeCurrentHp ?? 0)
+        );
+        if (bestKnownMaxHp > 100) {
+            return Math.max(1, bestKnownMaxHp, bestKnownCurrentHp);
+        }
+
+        return Math.max(1, baseMaxHp, bestKnownCurrentHp);
+    }
+
+    private static shouldDeferPlayerRegenForCombatStats(client: Client, nowMs: number): boolean {
+        if (!client.combatStatsDirty) {
+            return false;
+        }
+
+        if (nowMs - Math.max(0, client.lastCombatStatsRefreshRequestAt) >= 1_000) {
+            client.lastCombatStatsRefreshRequestAt = nowMs;
+            CharacterSync.requestCombatStatsRefresh(client);
+        }
+        return !client.allowDirtyCombatStatsRegen;
+    }
+
+    private static buildCharRegenPayload(entityId: number, amount: number): Buffer {
+        const bb = new BitBuffer(false);
+        bb.writeMethod4(entityId);
+        bb.writeMethod4(amount);
+        return bb.toBuffer();
+    }
+
+    private static sendCharRegen(client: Client, entityId: number, amount: number): void {
+        client.send(0x3B, CombatHandler.buildCharRegenPayload(entityId, amount));
+    }
+
+    private static buildHpDeltaPayload(entityId: number, delta: number): Buffer {
+        const bb = new BitBuffer(false);
+        bb.writeMethod4(entityId);
+        bb.writeMethod45(delta);
+        return bb.toBuffer();
+    }
+
+    private static buildEntityStatePayload(entityId: number, entState: number, facingLeft: boolean): Buffer {
+        const bb = new BitBuffer(false);
+        bb.writeMethod4(entityId);
+        bb.writeMethod45(0);
+        bb.writeMethod45(0);
+        bb.writeMethod45(0);
+        bb.writeMethod6(entState, 2);
+        bb.writeMethod15(facingLeft);
+        bb.writeMethod15(false);
+        bb.writeMethod15(false);
+        bb.writeMethod15(false);
+        bb.writeMethod15(false);
+        bb.writeMethod15(false);
+        return bb.toBuffer();
+    }
+
+    private static buildEntityStatePayloadFromParts(
+        entityId: number,
+        x: number,
+        y: number,
+        v: number,
+        entState: number,
+        flags: boolean[]
+    ): Buffer {
+        const bb = new BitBuffer(false);
+        bb.writeMethod4(entityId);
+        bb.writeMethod45(x);
+        bb.writeMethod45(y);
+        bb.writeMethod45(v);
+        bb.writeMethod6(entState, 2);
+        for (let i = 0; i < 6; i++) {
+            bb.writeMethod15(Boolean(flags[i]));
+        }
+        return bb.toBuffer();
+    }
+
+    private static buildDestroyEntityPayload(entityId: number, immediate: boolean = true): Buffer {
+        const bb = new BitBuffer(false);
+        bb.writeMethod4(entityId);
+        bb.writeMethod15(immediate);
+        return bb.toBuffer();
+    }
+
+    private static getEntityCombatActivityAt(entity: any): number {
+        return Math.max(0, Math.round(Number(entity?.lastCombatActivityAt ?? 0)));
+    }
+
+    private static setEntityCombatActivity(entity: any, atMs: number): void {
+        if (!entity || typeof entity !== 'object') {
+            return;
+        }
+
+        entity.lastCombatActivityAt = Math.max(0, Math.round(atMs));
+    }
+
+    private static getEntityLastRegenTickAt(entity: any): number {
+        return Math.max(0, Math.round(Number(entity?.lastCombatRegenTickAt ?? 0)));
+    }
+
+    private static setEntityLastRegenTickAt(entity: any, atMs: number): void {
+        if (!entity || typeof entity !== 'object') {
+            return;
+        }
+
+        entity.lastCombatRegenTickAt = Math.max(0, Math.round(atMs));
+    }
+
+    private static notePlayerCombatActivity(client: Client, atMs: number): void {
+        client.lastCombatActivityAt = Math.max(0, Math.round(atMs));
+        client.lastCombatRegenTickAt = 0;
+    }
+
+    private static noteHostileCombatActivity(entity: any, atMs: number): void {
+        CombatHandler.setEntityCombatActivity(entity, atMs);
+        CombatHandler.setEntityLastRegenTickAt(entity, 0);
+    }
+
+    private static noteHostileAggroTarget(entity: any, targetSession: Client | null, atMs: number): void {
+        if (!entity || typeof entity !== 'object' || !targetSession?.playerSpawned || targetSession.clientEntID <= 0) {
+            return;
+        }
+
+        CombatHandler.noteHostileCombatActivity(entity, atMs);
+        entity.aggroTargetEntityId = targetSession.clientEntID;
+        entity.aggroTargetToken = targetSession.token;
+    }
+
+    private static getPendingRegenTicks(
+        lastCombatActivityAt: number,
+        lastRegenTickAt: number,
+        nowMs: number,
+        delayMs: number,
+        intervalMs: number
+    ): { ticks: number; baseTickAt: number } | null {
+        if (lastCombatActivityAt <= 0) {
+            return null;
+        }
+
+        const regenReadyAt = lastCombatActivityAt + delayMs;
+        const baseTickAt = Math.max(regenReadyAt, lastRegenTickAt || regenReadyAt);
+        const elapsedMs = nowMs - baseTickAt;
+        if (elapsedMs < intervalMs) {
+            return null;
+        }
+
+        return {
+            ticks: Math.floor(elapsedMs / intervalMs),
+            baseTickAt
+        };
+    }
+
+    private static isEntityDead(entity: any): boolean {
+        return Boolean(entity?.dead) || Number(entity?.entState ?? EntityState.ACTIVE) === EntityState.DEAD;
+    }
+
+    private static isDungeonBossEntity(levelScope: string, entity: any): boolean {
+        return GameData.isDungeonBossEntity(getScopeLevelName(levelScope), entity);
+    }
+
+    private static estimateHostileMaxHp(entity: any): number {
+        const entType = GameData.getEntType(String(entity?.name ?? '')) ?? {};
+        const rawLevel = Number(entity?.level ?? entType?.Level ?? entType?.baseLevel ?? entType?.ExpLevel ?? 1);
+        const hitPointScale = Number(entity?.HitPoints ?? entity?.hitPoints ?? entType?.HitPoints ?? NaN);
+        if (!Number.isFinite(hitPointScale) || hitPointScale <= 0) {
+            return 0;
+        }
+
+        return Math.max(1, Math.round(CombatHandler.getHostileBaseHpForLevel(rawLevel) * hitPointScale));
+    }
+
+    private static getNpcHealthState(entity: any): { maxHp: number; currentHp: number; authoritativeKill: boolean } | null {
+        if (!entity || entity.isPlayer) {
+            return null;
+        }
+        if (EntityHandler.isHomeDummyEntity(entity)) {
+            const maxHp = Math.max(1, CombatHandler.estimateHostileMaxHp(entity));
+            return {
+                maxHp,
+                currentHp: maxHp,
+                authoritativeKill: false
+            };
+        }
+
+        const explicitMaxHp = Math.max(0, Math.round(Number(entity.maxHp ?? 0)));
+        const rawHp = Number(entity.hp ?? NaN);
+        const estimatedMaxHp = CombatHandler.estimateHostileMaxHp(entity);
+        const maxHp = explicitMaxHp > 0
+            ? explicitMaxHp
+            : estimatedMaxHp > 0
+                ? estimatedMaxHp
+                : (Number.isFinite(rawHp) ? Math.max(1, Math.round(rawHp)) : 0);
+        if (maxHp <= 0) {
+            return null;
+        }
+
+        let currentHp = 0;
+        if (Number.isFinite(rawHp)) {
+            currentHp = Math.round(rawHp);
+        } else {
+            const healthDelta = Math.round(Number(entity.healthDelta ?? entity.health_delta ?? 0));
+            currentHp = maxHp + Math.min(0, healthDelta);
+        }
+
+        return {
+            maxHp,
+            currentHp: Math.max(0, Math.min(maxHp, currentHp)),
+            authoritativeKill: !Boolean(entity.clientSpawned) || (explicitMaxHp > 0 && Number.isFinite(rawHp))
+        };
+    }
+
+    private static applyNpcHealthState(entity: any, maxHp: number, currentHp: number, authoritativeKill: boolean): number {
+        if (!entity || typeof entity !== 'object') {
+            return 0;
+        }
+
+        const normalizedHp = authoritativeKill
+            ? Math.max(0, Math.min(maxHp, Math.round(currentHp)))
+            : Math.max(1, Math.min(maxHp, Math.round(currentHp)));
+        const healthDelta = normalizedHp - maxHp;
+
+        entity.maxHp = maxHp;
+        entity.hp = normalizedHp;
+        entity.healthDelta = healthDelta;
+        entity.health_delta = healthDelta;
+        entity.dead = authoritativeKill ? normalizedHp <= 0 : false;
+        if (entity.dead) {
+            entity.entState = EntityState.DEAD;
+        } else if (Number(entity.entState ?? EntityState.ACTIVE) === EntityState.DEAD) {
+            entity.entState = EntityState.ACTIVE;
+        }
+
+        return normalizedHp;
+    }
+
+    private static shouldDeferPowerHitKillToClient(levelScope: string, entity: any): boolean {
+        const levelName = getScopeLevelName(levelScope);
+        if (
+            !levelName ||
+            !CombatHandler.POWER_HIT_CLIENT_AUTHORITY_BOSS_LEVELS.has(levelName) ||
+            !Boolean(entity?.clientSpawned)
+        ) {
+            return false;
+        }
+
+        const entityName = String(entity?.name ?? entity?.EntName ?? entity?.entName ?? '').trim();
+        return CombatHandler.POWER_HIT_CLIENT_AUTHORITY_BOSS_NAMES.has(entityName);
+    }
+
+    private static noteCombatInteraction(levelScope: string, sourceId: number, targetId: number, fallbackClient: Client, atMs: number = Date.now()): void {
+        if (!levelScope || sourceId <= 0 || targetId <= 0) {
+            return;
+        }
+
+        const sourceEntity = CombatHandler.resolveLevelEntity(levelScope, sourceId);
+        const targetEntity = CombatHandler.resolveLevelEntity(levelScope, targetId);
+        const sourceSession = CombatHandler.resolveCombatSourceSession(levelScope, sourceId, fallbackClient);
+        const targetSession = CombatHandler.findPlayerSessionByEntityId(targetId);
+        const hostileSource = sourceEntity && !sourceEntity.isPlayer && Number(sourceEntity.team ?? 0) === EntityTeam.ENEMY
+            ? sourceEntity
+            : null;
+        const hostileTarget = targetEntity && !targetEntity.isPlayer && Number(targetEntity.team ?? 0) === EntityTeam.ENEMY
+            ? targetEntity
+            : null;
+
+        if (sourceSession && hostileTarget && getClientLevelScope(sourceSession) === levelScope) {
+            CombatHandler.notePlayerCombatActivity(sourceSession, atMs);
+        }
+        if (targetSession && hostileSource && getClientLevelScope(targetSession) === levelScope) {
+            CombatHandler.notePlayerCombatActivity(targetSession, atMs);
+        }
+        if (hostileSource) {
+            CombatHandler.noteHostileAggroTarget(hostileSource, targetSession, atMs);
+        }
+        if (hostileTarget) {
+            CombatHandler.noteHostileAggroTarget(hostileTarget, sourceSession, atMs);
+        }
+    }
+
+    private static processPlayerOutOfCombatRegen(client: Client, nowMs: number): void {
+        if (!client.playerSpawned || !client.character || client.clientEntID <= 0) {
+            return;
+        }
+
+        const levelScope = getClientLevelScope(client);
+        if (!levelScope) {
+            return;
+        }
+        if (CombatHandler.shouldDeferPlayerRegenForCombatStats(client, nowMs)) {
+            return;
+        }
+
+        const entity = client.entities.get(client.clientEntID) ??
+            CombatHandler.resolveLevelEntity(levelScope, client.clientEntID);
+        const levelEntity = CombatHandler.resolveLevelEntity(levelScope, client.clientEntID);
+        if (CombatHandler.isEntityDead(entity) || CombatHandler.isEntityDead(levelEntity)) {
+            return;
+        }
+
+        const maxHp = CombatHandler.resolvePlayerMaxHp(client, entity, levelEntity);
+        const authoritativeMaxHp = Math.round(Number(client.authoritativeMaxHp ?? 0));
+        const authoritativeCurrentHp = Math.round(Number(client.authoritativeCurrentHp ?? NaN));
+        const currentHp = Math.max(
+            0,
+            Math.min(
+                maxHp,
+                Number.isFinite(authoritativeCurrentHp) && authoritativeMaxHp > 100
+                    ? authoritativeCurrentHp
+                    : Math.round(Number(entity?.hp ?? levelEntity?.hp ?? client.authoritativeCurrentHp ?? maxHp))
+            )
+        );
+        if (currentHp <= 0 || currentHp >= maxHp) {
+            return;
+        }
+
+        if (Math.max(0, client.lastCombatActivityAt) <= 0) {
+            client.lastCombatActivityAt = Math.max(0, nowMs - CombatHandler.PLAYER_OUT_OF_COMBAT_REGEN_DELAY_MS);
+            client.lastCombatRegenTickAt = 0;
+            return;
+        }
+
+        const regenReadyAt = Math.max(0, client.lastCombatActivityAt) + CombatHandler.PLAYER_OUT_OF_COMBAT_REGEN_DELAY_MS;
+        if (nowMs < regenReadyAt) {
+            return;
+        }
+
+        const healAmount = maxHp - currentHp;
+        if (healAmount <= 0) {
+            return;
+        }
+
+        const nextHp = currentHp + healAmount;
+        if (entity && typeof entity === 'object') {
+            entity.maxHp = maxHp;
+            entity.hp = nextHp;
+            entity.dead = false;
+            if (Number(entity.entState ?? EntityState.ACTIVE) === EntityState.DEAD) {
+                entity.entState = EntityState.ACTIVE;
+            }
+        }
+
+        if (levelEntity && typeof levelEntity === 'object') {
+            levelEntity.maxHp = maxHp;
+            levelEntity.hp = nextHp;
+            levelEntity.dead = false;
+            if (Number(levelEntity.entState ?? EntityState.ACTIVE) === EntityState.DEAD) {
+                levelEntity.entState = EntityState.ACTIVE;
+            }
+        }
+
+        client.authoritativeMaxHp = maxHp;
+        client.authoritativeCurrentHp = nextHp;
+        client.lastCombatRegenTickAt = nowMs;
+
+        const payload = CombatHandler.buildCharRegenPayload(client.clientEntID, healAmount);
+        client.send(0x3B, payload);
+        CombatHandler.broadcastToSameLevel(levelScope, 0x3B, payload, [client.clientEntID], client);
+    }
+
+    private static processHostileOutOfCombatRegen(levelScope: string, entity: any, nowMs: number): void {
+        if (!entity || entity.isPlayer || Number(entity.team ?? 0) !== EntityTeam.ENEMY) {
+            return;
+        }
+        if (!CombatHandler.isDungeonBossEntity(levelScope, entity)) {
+            return;
+        }
+
+        const healthState = CombatHandler.getNpcHealthState(entity);
+        if (!healthState || CombatHandler.isEntityDead(entity) || healthState.currentHp <= 0 || healthState.currentHp >= healthState.maxHp) {
+            return;
+        }
+
+        const regenState = CombatHandler.getPendingRegenTicks(
+            CombatHandler.getEntityCombatActivityAt(entity),
+            CombatHandler.getEntityLastRegenTickAt(entity),
+            nowMs,
+            CombatHandler.HOSTILE_OUT_OF_COMBAT_REGEN_DELAY_MS,
+            CombatHandler.HOSTILE_OUT_OF_COMBAT_REGEN_INTERVAL_MS
+        );
+        if (!regenState) {
+            return;
+        }
+
+        const healPerTick = Math.max(1, Math.round(CombatHandler.HOSTILE_REGEN_RATE * healthState.maxHp));
+        const requestedHeal = Math.min(healthState.maxHp - healthState.currentHp, healPerTick * regenState.ticks);
+        if (requestedHeal <= 0) {
+            return;
+        }
+
+        const nextHp = CombatHandler.applyNpcHealthState(
+            entity,
+            healthState.maxHp,
+            healthState.currentHp + requestedHeal,
+            healthState.authoritativeKill
+        );
+        const actualHeal = nextHp - healthState.currentHp;
+        if (actualHeal <= 0) {
+            return;
+        }
+
+        CombatHandler.setEntityLastRegenTickAt(
+            entity,
+            regenState.baseTickAt + (regenState.ticks * CombatHandler.HOSTILE_OUT_OF_COMBAT_REGEN_INTERVAL_MS)
+        );
+        CombatHandler.syncHostileHealthCopies(levelScope, entity, nextHp, healthState.maxHp);
+
+        const payload = CombatHandler.buildCharRegenPayload(Number(entity.id ?? 0), actualHeal);
+        CombatHandler.broadcastHostileRegenPacket(levelScope, entity, payload);
+    }
+
+    private static broadcastHostileRegenPacket(levelScope: string, entity: any, payload: Buffer): void {
+        if (!levelScope) {
+            return;
+        }
+
+        const entityId = Math.max(0, Math.round(Number(entity?.id ?? 0)));
+        if (entityId <= 0) {
+            return;
+        }
+
+        const sourceRoomId = Number.isFinite(Number(entity?.roomId)) ? Number(entity.roomId) : -1;
+        for (const viewer of GlobalState.sessionsByToken.values()) {
+            if (!viewer.playerSpawned || getClientLevelScope(viewer) !== levelScope) {
+                continue;
+            }
+            if (sourceRoomId >= 0 && !sharesRoomIds(viewer.currentRoomId, sourceRoomId)) {
+                continue;
+            }
+
+            const canResolveEntity =
+                CombatHandler.canViewerResolveCombatEntity(viewer, levelScope, entityId) ||
+                viewer.entities.has(entityId) ||
+                viewer.knownEntityIds.has(entityId);
+            if (!canResolveEntity) {
+                continue;
+            }
+
+            viewer.send(0x3B, CombatHandler.translateOutboundPacketForViewer(viewer, 0x3B, payload));
+        }
+    }
+
+    private static syncHostileHealthCopies(levelScope: string, sourceEntity: any, currentHp: number, maxHp: number): void {
+        const entityId = Math.max(0, Math.round(Number(sourceEntity?.id ?? 0)));
+        if (!levelScope || entityId <= 0) {
+            return;
+        }
+
+        const healthDelta = currentHp - maxHp;
+        const apply = (entity: any): void => {
+            if (!entity || typeof entity !== 'object' || entity.isPlayer || Number(entity.id ?? 0) !== entityId) {
+                return;
+            }
+            entity.maxHp = maxHp;
+            entity.hp = currentHp;
+            entity.healthDelta = healthDelta;
+            entity.health_delta = healthDelta;
+            if (currentHp > 0 && Number(entity.entState ?? EntityState.ACTIVE) === EntityState.DEAD) {
+                entity.entState = EntityState.ACTIVE;
+                entity.dead = false;
+            }
+        };
+
+        apply(GlobalState.levelEntities.get(levelScope)?.get(entityId));
+        for (const session of GlobalState.sessionsByToken.values()) {
+            if (getClientLevelScope(session) !== levelScope) {
+                continue;
+            }
+            apply(session.entities.get(entityId));
+        }
+    }
+
+    private static collectHostileRegenCandidates(levelScope: string): any[] {
+        const candidates: any[] = [];
+        const seenIds = new Set<number>();
+        const add = (entity: any): void => {
+            const entityId = Math.max(0, Math.round(Number(entity?.id ?? 0)));
+            if (entityId <= 0 || seenIds.has(entityId)) {
+                return;
+            }
+            seenIds.add(entityId);
+            candidates.push(entity);
+        };
+
+        const levelMap = GlobalState.levelEntities.get(levelScope);
+        if (levelMap) {
+            for (const entity of levelMap.values()) {
+                add(entity);
+            }
+        }
+
+        for (const session of GlobalState.sessionsByToken.values()) {
+            if (!session.playerSpawned || getClientLevelScope(session) !== levelScope) {
+                continue;
+            }
+            for (const entity of session.entities.values()) {
+                add(entity);
+            }
+        }
+
+        return candidates;
+    }
+
+    static processOutOfCombatRegen(levelScope: string, nowMs: number = Date.now()): void {
+        if (!levelScope) {
+            return;
+        }
+
+        for (const session of GlobalState.sessionsByToken.values()) {
+            if (!session.playerSpawned || getClientLevelScope(session) !== levelScope) {
+                continue;
+            }
+
+            CombatHandler.processPlayerOutOfCombatRegen(session, nowMs);
+        }
+
+        for (const entity of CombatHandler.collectHostileRegenCandidates(levelScope)) {
+            CombatHandler.processHostileOutOfCombatRegen(levelScope, entity, nowMs);
+        }
+    }
+
+    private static buildPowerCastPayload(info: PowerCastRelayInfo): Buffer {
+        const bb = new BitBuffer(false);
+        bb.writeMethod4(info.sourceId);
+        bb.writeMethod4(info.powerId);
+        bb.writeMethod15(info.hasTargetEntity);
+        bb.writeMethod15(info.hasTargetPos && Boolean(info.targetPos));
+        if (info.hasTargetPos && info.targetPos) {
+            bb.writeMethod24(Math.round(info.targetPos.x));
+            bb.writeMethod24(Math.round(info.targetPos.y));
+        }
+        bb.writeMethod15(info.projectileId !== null);
+        if (info.projectileId !== null) {
+            bb.writeMethod4(Math.max(0, Math.round(info.projectileId)));
+        }
+        bb.writeMethod15(info.isPersistent);
+        bb.writeMethod15(info.comboData !== null);
+        if (info.comboData) {
+            bb.writeMethod15(info.comboData.isMelee);
+            bb.writeMethod4(Math.max(0, Math.round(info.comboData.id)));
+        }
+        bb.writeMethod15(false);
+        return bb.toBuffer();
+    }
+
+    private static buildPowerHitPayload(info: PowerHitRelayInfo, damage: number): Buffer {
+        const bb = new BitBuffer(false);
+        bb.writeMethod4(info.targetId);
+        bb.writeMethod4(info.sourceId);
+        bb.writeMethod24(CombatHandler.clampRelayPowerHitDamage(damage));
+        bb.writeMethod4(info.powerId);
+        bb.writeMethod15(info.animOverrideId !== null);
+        if (info.animOverrideId !== null) {
+            bb.writeMethod4(info.animOverrideId);
+        }
+        bb.writeMethod15(info.effectOverrideId !== null);
+        if (info.effectOverrideId !== null) {
+            bb.writeMethod4(info.effectOverrideId);
+        }
+        bb.writeMethod15(info.isCrit);
+        return bb.toBuffer();
+    }
+
+    private static buildBuffTickDotPayload(info: BuffTickDotInfo): Buffer {
+        const bb = new BitBuffer(false);
+        bb.writeMethod4(info.targetId);
+        bb.writeMethod4(info.sourceId);
+        bb.writeMethod4(info.powerId);
+        bb.writeMethod45(info.rawDamage);
+        bb.writeMethod20(5, Math.max(0, Math.round(Number(info.tailBits) || 0)) & 0x1F);
+        return bb.toBuffer();
+    }
+
+    private static translateEntityIdForViewer(viewer: Client, entityId: number): number {
+        return EntityHandler.resolveEntityLocalId(viewer, entityId);
+    }
+
+    private static translateOutboundPacketForViewer(viewer: Client, packetId: number, data: Buffer): Buffer {
+        try {
+            switch (packetId) {
+                case 0x09: {
+                    const info = CombatHandler.parsePowerCastRelayInfo(data);
+                    if (!info) {
+                        return data;
+                    }
+
+                    const sourceId = CombatHandler.translateEntityIdForViewer(viewer, info.sourceId);
+                    if (sourceId === info.sourceId) {
+                        return data;
+                    }
+
+                    return CombatHandler.buildPowerCastPayload({
+                        ...info,
+                        sourceId
+                    });
+                }
+                case 0x0A: {
+                    const info = CombatHandler.parsePowerHitRelayInfo(data);
+                    if (!info) {
+                        return data;
+                    }
+
+                    const targetId = CombatHandler.translateEntityIdForViewer(viewer, info.targetId);
+                    const sourceId = CombatHandler.translateEntityIdForViewer(viewer, info.sourceId);
+                    if (targetId === info.targetId && sourceId === info.sourceId) {
+                        return data;
+                    }
+
+                    return CombatHandler.buildPowerHitPayload({
+                        ...info,
+                        targetId,
+                        sourceId
+                    }, info.damage);
+                }
+                case 0x79: {
+                    const info = CombatHandler.parseBuffTickDotInfo(data);
+                    if (!info) {
+                        return data;
+                    }
+
+                    const targetId = CombatHandler.translateEntityIdForViewer(viewer, info.targetId);
+                    const sourceId = CombatHandler.translateEntityIdForViewer(viewer, info.sourceId);
+                    if (targetId === info.targetId && sourceId === info.sourceId) {
+                        return data;
+                    }
+
+                    return CombatHandler.buildBuffTickDotPayload({
+                        ...info,
+                        targetId,
+                        sourceId
+                    });
+                }
+                case 0x07: {
+                    const br = new BitReader(data);
+                    const entityId = br.readMethod4();
+                    const localEntityId = CombatHandler.translateEntityIdForViewer(viewer, entityId);
+                    if (localEntityId === entityId) {
+                        return data;
+                    }
+
+                    const x = br.readMethod45();
+                    const y = br.readMethod45();
+                    const v = br.readMethod45();
+                    const entState = br.readMethod20(2);
+                    const flags = [
+                        br.readMethod15(),
+                        br.readMethod15(),
+                        br.readMethod15(),
+                        br.readMethod15(),
+                        br.readMethod15(),
+                        br.readMethod15()
+                    ];
+                    return CombatHandler.buildEntityStatePayloadFromParts(localEntityId, x, y, v, entState, flags);
+                }
+                case 0x0D: {
+                    const br = new BitReader(data);
+                    const entityId = br.readMethod4();
+                    const localEntityId = CombatHandler.translateEntityIdForViewer(viewer, entityId);
+                    if (localEntityId === entityId) {
+                        return data;
+                    }
+
+                    const immediate = br.readMethod15();
+                    return CombatHandler.buildDestroyEntityPayload(localEntityId, immediate);
+                }
+                case 0x3A: {
+                    const br = new BitReader(data);
+                    const entityId = br.readMethod9();
+                    const localEntityId = CombatHandler.translateEntityIdForViewer(viewer, entityId);
+                    if (localEntityId === entityId) {
+                        return data;
+                    }
+
+                    return CombatHandler.buildHpDeltaPayload(localEntityId, br.readMethod45());
+                }
+                case 0x3B: {
+                    const br = new BitReader(data);
+                    const entityId = br.readMethod9();
+                    const localEntityId = CombatHandler.translateEntityIdForViewer(viewer, entityId);
+                    if (localEntityId === entityId) {
+                        return data;
+                    }
+
+                    return CombatHandler.buildCharRegenPayload(localEntityId, br.readMethod9());
+                }
+                case 0x82: {
+                    const br = new BitReader(data);
+                    const entityId = br.readMethod9();
+                    const localEntityId = CombatHandler.translateEntityIdForViewer(viewer, entityId);
+                    if (localEntityId === entityId) {
+                        return data;
+                    }
+
+                    const bb = new BitBuffer(false);
+                    bb.writeMethod4(localEntityId);
+                    bb.writeMethod24(br.readMethod24());
+                    return bb.toBuffer();
+                }
+                default:
+                    return data;
+            }
+        } catch {
+            return data;
+        }
+    }
+
+    private static resolveClientEntityAliases(client: Client, info: PowerHitRelayInfo): PowerHitRelayInfo {
+        const targetId = EntityHandler.resolveEntityAlias(client, info.targetId);
+        const sourceId = EntityHandler.resolveEntityAlias(client, info.sourceId);
+        if (targetId === info.targetId && sourceId === info.sourceId) {
+            return info;
+        }
+
+        return {
+            ...info,
+            targetId,
+            sourceId
+        };
+    }
+
+    private static armBossRegenForPlayerDeath(client: Client, nowMs: number = Date.now()): void {
+        if (client.enemyDeathRegenArmed || !client.currentLevel) {
+            return;
+        }
+
+        const levelScope = getClientLevelScope(client);
+        client.enemyDeathRegenArmed = true;
+        const firstTickActivityAt = nowMs - CombatHandler.HOSTILE_OUT_OF_COMBAT_REGEN_DELAY_MS;
+
+        for (const entity of CombatHandler.collectHostileRegenCandidates(levelScope)) {
+            const entityId = Math.max(0, Math.round(Number(entity?.id ?? 0)));
+            if (entityId <= 0 || EntityHandler.isClientOwnPlayerEntity(client, levelScope, entityId, entity)) {
+                continue;
+            }
+            if (
+                Boolean(entity?.isPlayer) ||
+                Number(entity?.team ?? 0) !== EntityTeam.ENEMY ||
+                !CombatHandler.isDungeonBossEntity(levelScope, entity)
+            ) {
+                continue;
+            }
+
+            CombatHandler.setEntityCombatActivity(entity, firstTickActivityAt);
+            CombatHandler.setEntityLastRegenTickAt(entity, 0);
+        }
+
+        CombatHandler.processOutOfCombatRegen(levelScope, nowMs);
+    }
+
+    static notePlayerDeathState(client: Client, nowMs: number = Date.now()): void {
+        if (!client.character || client.clientEntID <= 0) {
+            return;
+        }
+
+        const levelScope = getClientLevelScope(client);
+        const entity = client.entities.get(client.clientEntID);
+        if (entity && typeof entity === 'object') {
+            entity.dead = true;
+            entity.entState = EntityState.DEAD;
+            entity.hp = 0;
+        }
+
+        const levelEntity = CombatHandler.resolveLevelEntity(levelScope, client.clientEntID);
+        if (levelEntity && typeof levelEntity === 'object') {
+            levelEntity.dead = true;
+            levelEntity.entState = EntityState.DEAD;
+            levelEntity.hp = 0;
+        }
+
+        client.authoritativeCurrentHp = 0;
+        CombatHandler.armBossRegenForPlayerDeath(client, nowMs);
+    }
+
+    private static clearEnemyDeathRegenArm(client: Client): void {
+        client.enemyDeathRegenArmed = false;
+    }
+
+    private static clearLevelEnemyRewardTrackingForRespawn(client: Client): void {
+        if (!client.currentLevel) {
+            return;
+        }
+
+        const levelScope = getClientLevelScope(client);
+        const levelMap = GlobalState.levelEntities.get(levelScope);
+        if (!levelMap) {
+            return;
+        }
+
+        for (const [entityId, entity] of levelMap.entries()) {
+            if (entityId <= 0 || EntityHandler.isClientOwnPlayerEntity(client, levelScope, entityId, entity)) {
+                continue;
+            }
+            if (Boolean(entity?.isPlayer) || Number(entity?.team ?? 0) !== 2) {
+                continue;
+            }
+
+            CombatHandler.clearEntityRewardTracking(levelScope, entityId);
+        }
+    }
+
+    private static findPlayerSessionByEntityId(entityId: number): Client | null {
+        for (const other of GlobalState.sessionsByToken.values()) {
+            if (other.clientEntID === entityId && other.character) {
+                return other;
+            }
+        }
+
+        return null;
+    }
+
+    private static resolveLevelEntity(levelName: string, entityId: number): any {
+        if (!levelName || entityId <= 0) {
+            return null;
+        }
+
+        return GlobalState.levelEntities.get(levelName)?.get(entityId) ?? null;
+    }
+
+    private static shouldSuppressCutsceneHostileCombat(client: Client, levelScope: string, sourceId: number): boolean {
+        if (!LevelHandler.isDungeonCutsceneCombatLocked(client) || !levelScope || sourceId <= 0) {
+            return false;
+        }
+
+        const sourceEntity = CombatHandler.resolveLevelEntity(levelScope, sourceId) ?? client.entities.get(sourceId);
+        return Boolean(sourceEntity && !sourceEntity.isPlayer && Number(sourceEntity.team ?? 0) === EntityTeam.ENEMY);
+    }
+
+    private static shouldMirrorClientSpawnEntityToParty(levelName: string, entity: any): boolean {
+        return EntityHandler.shouldMirrorClientSpawnEntityToParty(levelName, entity);
+    }
+
+    private static getCombatRecipients(anchor: Client, includeAnchor: boolean = false): Client[] {
+        const recipients: Client[] = [];
+        const levelScope = getClientLevelScope(anchor);
+        if (!levelScope || !anchor.playerSpawned) {
+            return recipients;
+        }
+
+        for (const other of GlobalState.sessionsByToken.values()) {
+            if (!other.playerSpawned || getClientLevelScope(other) !== levelScope) {
+                continue;
+            }
+            if (!includeAnchor && other === anchor) {
+                continue;
+            }
+            if (!shouldShareCombatView(anchor, other)) {
+                continue;
+            }
+
+            recipients.push(other);
+        }
+
+        return recipients;
+    }
+
+    private static canViewerResolveAnchoredCombatEntity(
+        viewer: Client,
+        anchor: Client,
+        levelScope: string,
+        entityId: number
+    ): boolean {
+        if (entityId <= 0) {
+            return true;
+        }
+
+        const canonicalEntity = CombatHandler.resolveLevelEntity(levelScope, entityId);
+        if (CombatHandler.shouldMirrorClientSpawnEntityToParty(anchor.currentLevel, canonicalEntity)) {
+            return EntityHandler.canClientResolveCanonicalEntity(viewer, entityId);
+        }
+
+        if (EntityHandler.ensureEntityKnown(viewer, anchor.currentLevel, entityId)) {
+            return true;
+        }
+
+        if (!areClientsInSameParty(anchor, viewer)) {
+            return false;
+        }
+
+        return false;
+    }
+
+    private static relayPartyLocalEntityDefeat(anchor: Client, levelScope: string, entityId: number): void {
+        if (!levelScope || entityId <= 0 || !anchor.playerSpawned) {
+            return;
+        }
+
+        for (const other of GlobalState.sessionsByToken.values()) {
+            const localEntityId = EntityHandler.resolveEntityLocalId(other, entityId);
+            let updateEntityId = localEntityId;
+            let localEntity = other.entities.get(localEntityId) ?? other.entities.get(entityId);
+            if (
+                localEntity &&
+                EntityHandler.isClientOwnPlayerEntity(other, levelScope, localEntityId, localEntity)
+            ) {
+                const canonicalLocalEntity = other.entities.get(entityId);
+                localEntity = canonicalLocalEntity && !Boolean(canonicalLocalEntity.isPlayer)
+                    ? canonicalLocalEntity
+                    : null;
+                updateEntityId = entityId;
+            }
+            if (
+                other === anchor ||
+                !other.playerSpawned ||
+                getClientLevelScope(other) !== levelScope ||
+                !areClientsInSameParty(anchor, other) ||
+                !localEntity ||
+                !CombatHandler.shouldMirrorClientSpawnEntityToParty(anchor.currentLevel, localEntity)
+            ) {
+                continue;
+            }
+
+            localEntity.dead = true;
+            localEntity.hp = 0;
+            localEntity.entState = EntityState.DEAD;
+            const maxHp = Math.max(0, Math.round(Number(localEntity.maxHp ?? 0)));
+            if (maxHp > 0) {
+                localEntity.healthDelta = -maxHp;
+                localEntity.health_delta = -maxHp;
+            }
+            other.entities.set(updateEntityId, localEntity);
+            other.knownEntityIds.delete(entityId);
+            other.send(0x07, CombatHandler.buildEntityStatePayload(updateEntityId, EntityState.DEAD, Boolean(localEntity.facingLeft)));
+        }
+    }
+
+    private static broadcastToSameLevel(
+        levelScope: string,
+        packetId: number,
+        data: Buffer,
+        referencedEntityIds: number[] = [],
+        excludedClient: Client | null = null
+    ): void {
+        if (!levelScope) {
+            return;
+        }
+
+        for (const other of GlobalState.sessionsByToken.values()) {
+            if (!other.playerSpawned || getClientLevelScope(other) !== levelScope || other === excludedClient) {
+                continue;
+            }
+
+            let missingEntity = false;
+            for (const entityId of referencedEntityIds) {
+                if (!CombatHandler.canViewerResolveCombatEntity(other, levelScope, entityId)) {
+                    missingEntity = true;
+                    break;
+                }
+            }
+            if (missingEntity) {
+                continue;
+            }
+
+            other.send(packetId, CombatHandler.translateOutboundPacketForViewer(other, packetId, data));
+        }
+    }
+
+    static broadcastEntityViewPacket(
+        levelScope: string,
+        sourceEntity: any,
+        packetId: number,
+        data: Buffer,
+        referencedEntityIds: number[] = [],
+        excludedClient: Client | null = null
+    ): void {
+        if (!levelScope) {
+            return;
+        }
+
+        const sourceRoomId = Number.isFinite(Number(sourceEntity?.roomId)) ? Number(sourceEntity.roomId) : -1;
+        const dedupedRefs = Array.from(new Set(referencedEntityIds.filter((id) => Number.isFinite(id) && id > 0)));
+
+        for (const other of GlobalState.sessionsByToken.values()) {
+            if (!other.playerSpawned || getClientLevelScope(other) !== levelScope || other === excludedClient) {
+                continue;
+            }
+            if (sourceRoomId >= 0 && !sharesRoomIds(other.currentRoomId, sourceRoomId)) {
+                continue;
+            }
+
+            let missingEntity = false;
+            for (const entityId of dedupedRefs) {
+                if (!CombatHandler.canViewerResolveCombatEntity(other, levelScope, entityId)) {
+                    missingEntity = true;
+                    break;
+                }
+            }
+            if (missingEntity) {
+                continue;
+            }
+
+            other.send(packetId, CombatHandler.translateOutboundPacketForViewer(other, packetId, data));
+        }
+    }
+
+    static broadcastToCombatRoom(anchor: Client, packetId: number, data: Buffer, includeAnchor: boolean = false, referencedEntityIds: number[] = []): void {
+        const levelScope = getClientLevelScope(anchor);
+        if (!levelScope || !anchor.playerSpawned) {
+            return;
+        }
+
+        for (const other of CombatHandler.getCombatRecipients(anchor, includeAnchor)) {
+            let missingEntity = false;
+            for (const entityId of referencedEntityIds) {
+                if (!CombatHandler.canViewerResolveAnchoredCombatEntity(other, anchor, levelScope, entityId)) {
+                    missingEntity = true;
+                    break;
+                }
+            }
+            if (missingEntity) {
+                continue;
+            }
+
+            other.send(packetId, CombatHandler.translateOutboundPacketForViewer(other, packetId, data));
+        }
+    }
+
+    private static broadcastCombatPacket(anchor: Client, packetId: number, data: Buffer, options: CombatRelayOptions = {}): void {
+        const referencedEntityIds = Array.from(new Set((options.referencedEntityIds ?? []).filter((id) => Number.isFinite(id) && id > 0)));
+        CombatHandler.broadcastToCombatRoom(anchor, packetId, data, Boolean(options.includeAnchor), referencedEntityIds);
+    }
+
+    private static canViewerResolveCombatEntity(viewer: Client, levelScope: string, entityId: number): boolean {
+        if (entityId <= 0) {
+            return true;
+        }
+
+        const entity = GlobalState.levelEntities.get(levelScope)?.get(entityId);
+        if (!entity) {
+            return false;
+        }
+
+        if (EntityHandler.shouldTrackKnownEntity(viewer.currentLevel, entity)) {
+            return EntityHandler.ensureEntityKnown(viewer, viewer.currentLevel, entityId);
+        }
+
+        if (CombatHandler.shouldMirrorClientSpawnEntityToParty(viewer.currentLevel, entity)) {
+            return EntityHandler.canClientResolveCanonicalEntity(viewer, entityId);
+        }
+
+        const isRoomScopedClientNpc = Boolean(
+            !entity.isPlayer &&
+            entity.clientSpawned &&
+            sharesRoomIds(viewer.currentRoomId, Number(entity.roomId ?? -1))
+        );
+        return isRoomScopedClientNpc;
+    }
+
+    private static broadcastPlayerHpDelta(targetSession: Client, delta: number): void {
+        if (!targetSession.playerSpawned || !targetSession.currentLevel || targetSession.clientEntID <= 0) {
+            return;
+        }
+
+        const payload = CombatHandler.buildHpDeltaPayload(targetSession.clientEntID, delta);
+        CombatHandler.broadcastToCombatRoom(targetSession, 0x3A, payload, true, [targetSession.clientEntID]);
+    }
+
+    private static broadcastPlayerState(targetSession: Client, entState: number, roomScoped: boolean = false): void {
+        if (!targetSession.playerSpawned || !targetSession.currentLevel || targetSession.clientEntID <= 0) {
+            return;
+        }
+
+        const entity = targetSession.entities.get(targetSession.clientEntID) ??
+            CombatHandler.resolveLevelEntity(getClientLevelScope(targetSession), targetSession.clientEntID);
+        const facingLeft = Boolean(entity?.facingLeft);
+        const payload = CombatHandler.buildEntityStatePayload(targetSession.clientEntID, entState, facingLeft);
+        if (roomScoped) {
+            const levelScope = getClientLevelScope(targetSession);
+            for (const other of GlobalState.sessionsByToken.values()) {
+                if (
+                    other === targetSession ||
+                    !other.playerSpawned ||
+                    getClientLevelScope(other) !== levelScope ||
+                    !sharesRoomIds(other.currentRoomId, targetSession.currentRoomId) ||
+                    !CombatHandler.canViewerResolveAnchoredCombatEntity(other, targetSession, levelScope, targetSession.clientEntID)
+                ) {
+                    continue;
+                }
+
+                other.send(0x07, CombatHandler.translateOutboundPacketForViewer(other, 0x07, payload));
+            }
+            return;
+        }
+
+        CombatHandler.broadcastToCombatRoom(targetSession, 0x07, payload, false, [targetSession.clientEntID]);
+    }
+
+    private static getEntityPosition(entity: any): CombatPoint | null {
+        if (!entity || typeof entity !== 'object') {
+            return null;
+        }
+
+        const x = Number(entity.physPosX ?? entity.x ?? entity.var_10 ?? NaN);
+        const y = Number(entity.physPosY ?? entity.y ?? entity.var_12 ?? NaN);
+        if (!Number.isFinite(x) || !Number.isFinite(y)) {
+            return null;
+        }
+
+        return {
+            x,
+            y
+        };
+    }
+
+    private static getEntityPierceRadius(entity: any): number {
+        const width = Math.max(0, Number(entity?.width ?? entity?.entType?.width ?? 0));
+        const height = Math.max(0, Number(entity?.height ?? entity?.entType?.height ?? 0));
+        return Math.max(CombatHandler.FIREBRAND_PIERCING_SHOT_MIN_HIT_RADIUS, width * 0.5, height * 0.35);
+    }
+
+    private static isFireBrandPiercingTarget(entity: any): boolean {
+        return Boolean(entity) &&
+            !Boolean(entity?.isPlayer) &&
+            (
+                Number(entity?.team ?? 0) === EntityTeam.ENEMY ||
+                EntityHandler.isHomeDummyEntity(entity)
+            );
+    }
+
+    private static collectFireBrandPiercingTargetsOnLine(
+        levelScope: string,
+        sourceEntity: any,
+        targetPos: CombatPoint | null
+    ): any[] {
+        const sourcePos = CombatHandler.getEntityPosition(sourceEntity);
+        if (!levelScope || !sourcePos || !targetPos) {
+            return [];
+        }
+
+        const dx = targetPos.x - sourcePos.x;
+        const dy = targetPos.y - sourcePos.y;
+        const distance = Math.hypot(dx, dy);
+        if (distance <= 0) {
+            return [];
+        }
+
+        const unitX = dx / distance;
+        const unitY = dy / distance;
+        const sourceId = Number(sourceEntity?.id ?? 0);
+        const sourceRoomId = Number.isFinite(Number(sourceEntity?.roomId)) ? Number(sourceEntity.roomId) : -1;
+        const targets: Array<{ entity: any; projection: number }> = [];
+
+        for (const candidate of GlobalState.levelEntities.get(levelScope)?.values() ?? []) {
+            const candidateId = Number(candidate?.id ?? 0);
+            if (candidateId <= 0 || candidateId === sourceId) {
+                continue;
+            }
+            if (!CombatHandler.isFireBrandPiercingTarget(candidate)) {
+                continue;
+            }
+            if (Boolean(candidate?.dead) || Number(candidate?.entState ?? EntityState.ACTIVE) === EntityState.DEAD) {
+                continue;
+            }
+            if (Boolean(candidate?.untargetable)) {
+                continue;
+            }
+            if (sourceRoomId >= 0 && !sharesRoomIds(sourceRoomId, Number(candidate?.roomId ?? -1))) {
+                continue;
+            }
+
+            const candidatePos = CombatHandler.getEntityPosition(candidate);
+            if (!candidatePos) {
+                continue;
+            }
+
+            const relX = candidatePos.x - sourcePos.x;
+            const relY = candidatePos.y - sourcePos.y;
+            const projection = relX * unitX + relY * unitY;
+            if (projection <= 0 || projection > CombatHandler.FIREBRAND_PIERCING_SHOT_RANGE) {
+                continue;
+            }
+
+            const closestX = sourcePos.x + unitX * projection;
+            const closestY = sourcePos.y + unitY * projection;
+            const perpendicularDistance = Math.hypot(candidatePos.x - closestX, candidatePos.y - closestY);
+            if (perpendicularDistance <= CombatHandler.getEntityPierceRadius(candidate)) {
+                targets.push({ entity: candidate, projection });
+            }
+        }
+
+        targets.sort((left, right) => left.projection - right.projection);
+        return targets.map((target) => target.entity);
+    }
+
+    private static getFireBrandPiercingCastKey(levelScope: string, sourceId: number): string {
+        return `${levelScope}:${sourceId}:${CombatHandler.FIREBRAND_PIERCING_SHOT_POWER_ID}`;
+    }
+
+    private static markFireBrandPiercingCastDamage(levelScope: string, sourceId: number): void {
+        CombatHandler.recentFireBrandPiercingCasts.set(
+            CombatHandler.getFireBrandPiercingCastKey(levelScope, sourceId),
+            Date.now()
+        );
+    }
+
+    private static didRecentlyApplyFireBrandPiercingCastDamage(levelScope: string, sourceId: number): boolean {
+        const key = CombatHandler.getFireBrandPiercingCastKey(levelScope, sourceId);
+        const appliedAt = Number(CombatHandler.recentFireBrandPiercingCasts.get(key) ?? 0);
+        if (appliedAt <= 0) {
+            return false;
+        }
+
+        if (Date.now() - appliedAt > CombatHandler.FIREBRAND_PIERCING_HIT_DEDUPE_MS) {
+            CombatHandler.recentFireBrandPiercingCasts.delete(key);
+            return false;
+        }
+
+        return true;
+    }
+
+    private static getFireBrandThirdShotHitKey(levelScope: string, sourceId: number, targetId: number): string {
+        return `${levelScope}:${sourceId}:${targetId}:${CombatHandler.FIREBRAND_THIRD_SHOT_POWER_ID}`;
+    }
+
+    private static shouldSuppressDuplicateFireBrandThirdShotHit(info: PowerHitRelayInfo, levelScope: string): boolean {
+        if (info.powerId !== CombatHandler.FIREBRAND_THIRD_SHOT_POWER_ID || info.sourceId <= 0 || info.targetId <= 0) {
+            return false;
+        }
+
+        const now = Date.now();
+        const key = CombatHandler.getFireBrandThirdShotHitKey(levelScope, info.sourceId, info.targetId);
+        const lastHitAt = Number(CombatHandler.recentFireBrandThirdShotHits.get(key) ?? 0);
+        if (lastHitAt > 0 && now - lastHitAt <= CombatHandler.FIREBRAND_THIRD_SHOT_HIT_DEDUPE_MS) {
+            CombatHandler.recentFireBrandThirdShotHits.set(key, now);
+            return true;
+        }
+
+        CombatHandler.recentFireBrandThirdShotHits.set(key, now);
+        for (const [hitKey, hitAt] of CombatHandler.recentFireBrandThirdShotHits) {
+            if (now - Number(hitAt) > CombatHandler.FIREBRAND_THIRD_SHOT_HIT_DEDUPE_MS) {
+                CombatHandler.recentFireBrandThirdShotHits.delete(hitKey);
+            }
+        }
+        return false;
+    }
+
+    private static resolveFireBrandPiercingShotDamage(sourceSession: Client, sourceEntity: any): number {
+        const localSource = sourceSession.clientEntID > 0 ? sourceSession.entities.get(sourceSession.clientEntID) : null;
+        const rawDamage = Math.max(
+            0,
+            Number(sourceEntity?.magicDamage ?? 0),
+            Number(localSource?.magicDamage ?? 0),
+            Number(sourceEntity?.meleeDamage ?? 0),
+            Number(localSource?.meleeDamage ?? 0)
+        );
+        if (Number.isFinite(rawDamage) && rawDamage > 0) {
+            return Math.max(1, Math.round(rawDamage));
+        }
+
+        return 25;
+    }
+
+    private static resolveFireBrandPiercingTargetPos(info: PowerCastRelayInfo, sourceEntity: any): CombatPoint | null {
+        if (info.targetPos) {
+            return info.targetPos;
+        }
+
+        const sourcePos = CombatHandler.getEntityPosition(sourceEntity);
+        if (!sourcePos) {
+            return null;
+        }
+
+        const facingLeft = Boolean(sourceEntity?.facingLeft ?? sourceEntity?.facing_left ?? false);
+        return {
+            x: sourcePos.x + (facingLeft ? -CombatHandler.FIREBRAND_PIERCING_SHOT_RANGE : CombatHandler.FIREBRAND_PIERCING_SHOT_RANGE),
+            y: sourcePos.y
+        };
+    }
+
+    private static applyFireBrandPiercingCastDamage(
+        client: Client,
+        levelScope: string,
+        info: PowerCastRelayInfo,
+        sourceSession: Client | null,
+        sourceEntity: any
+    ): void {
+        if (
+            info.powerId !== CombatHandler.FIREBRAND_PIERCING_SHOT_POWER_ID ||
+            !sourceSession ||
+            !sourceEntity
+        ) {
+            return;
+        }
+
+        const targetPos = CombatHandler.resolveFireBrandPiercingTargetPos(info, sourceEntity);
+        let targets = CombatHandler.collectFireBrandPiercingTargetsOnLine(levelScope, sourceEntity, targetPos);
+        if (targets.length === 0 && info.targetPos) {
+            targets = CombatHandler.collectFireBrandPiercingTargetsOnLine(
+                levelScope,
+                sourceEntity,
+                CombatHandler.resolveFireBrandPiercingTargetPos({ ...info, targetPos: null }, sourceEntity)
+            );
+        }
+        if (targets.length === 0) {
+            return;
+        }
+
+        const damage = CombatHandler.resolveFireBrandPiercingShotDamage(sourceSession, sourceEntity);
+        CombatHandler.markFireBrandPiercingCastDamage(levelScope, info.sourceId);
+        for (const targetEntity of targets) {
+            const targetId = Number(targetEntity?.id ?? 0);
+            if (targetId <= 0) {
+                continue;
+            }
+
+            CombatHandler.noteCombatInteraction(levelScope, info.sourceId, targetId, client);
+            CombatHandler.maybeRecordNpcContribution(levelScope, targetId, info.sourceId, damage, client);
+            noteDungeonRunHit(sourceSession, {
+                sourceId: info.sourceId,
+                targetId,
+                targetEntity,
+                damage
+            });
+
+            const deferDungeonCompletionUntilDestroy = Boolean(
+                MissionHandler.shouldProcessEnemyKillStateDungeonCompletion(client, targetEntity)
+            );
+            const resolution = CombatHandler.updateNpcTargetAfterHit(levelScope, targetId, damage);
+            if (resolution.killed && resolution.entity && !deferDungeonCompletionUntilDestroy) {
+                CombatHandler.handleEnemyDefeatState(sourceSession, levelScope, targetId, resolution.entity);
+            }
+
+            const relayInfo: PowerHitRelayInfo = {
+                targetId,
+                sourceId: info.sourceId,
+                damage,
+                powerId: info.powerId,
+                animOverrideId: null,
+                effectOverrideId: null,
+                isCrit: false
+            };
+            CombatHandler.broadcastCombatPacket(
+                client,
+                0x0A,
+                CombatHandler.buildPowerHitPayload(relayInfo, damage),
+                {
+                    includeAnchor: true,
+                    referencedEntityIds: [targetId, info.sourceId]
+                }
+            );
+        }
+    }
+
+    private static resolvePowerCastSourceEntity(levelScope: string, sourceId: number, fallbackClient: Client): any {
+        if (sourceId <= 0) {
+            return null;
+        }
+
+        const levelEntity = CombatHandler.resolveLevelEntity(levelScope, sourceId);
+        if (levelEntity) {
+            return levelEntity;
+        }
+
+        if (fallbackClient.clientEntID === sourceId) {
+            return fallbackClient.entities.get(sourceId) ?? null;
+        }
+
+        return CombatHandler.findPlayerSessionByEntityId(sourceId)?.entities.get(sourceId) ?? null;
+    }
+
+    private static findSyntheticPowerCastTargetPos(levelScope: string, sourceEntity: any): CombatPoint | null {
+        const sourcePos = CombatHandler.getEntityPosition(sourceEntity);
+        if (!sourcePos) {
+            return null;
+        }
+
+        const levelMap = GlobalState.levelEntities.get(levelScope);
+        const sourceId = Number(sourceEntity?.id ?? 0);
+        const sourceTeam = Number(sourceEntity?.team ?? 0);
+        const sourceRoomId = Number.isFinite(Number(sourceEntity?.roomId)) ? Number(sourceEntity.roomId) : -1;
+        const facingLeft = Boolean(sourceEntity?.facingLeft);
+
+        let bestFacingTarget: { pos: CombatPoint; distanceSq: number } | null = null;
+        let bestAnyTarget: { pos: CombatPoint; distanceSq: number } | null = null;
+
+        for (const candidate of levelMap?.values() ?? []) {
+            const candidateId = Number(candidate?.id ?? 0);
+            if (candidateId <= 0 || candidateId === sourceId) {
+                continue;
+            }
+            if (Boolean(candidate?.dead) || Number(candidate?.entState ?? EntityState.ACTIVE) === EntityState.DEAD) {
+                continue;
+            }
+            if (Boolean(candidate?.untargetable)) {
+                continue;
+            }
+
+            const candidateTeam = Number(candidate?.team ?? 0);
+            if (sourceTeam > 0 && candidateTeam > 0 && sourceTeam === candidateTeam) {
+                continue;
+            }
+            if (sourceRoomId >= 0 && !sharesRoomIds(sourceRoomId, Number(candidate?.roomId ?? -1))) {
+                continue;
+            }
+
+            const candidatePos = CombatHandler.getEntityPosition(candidate);
+            if (!candidatePos) {
+                continue;
+            }
+
+            const dx = candidatePos.x - sourcePos.x;
+            const dy = candidatePos.y - sourcePos.y;
+            const distanceSq = dx * dx + dy * dy;
+            if (distanceSq > 500 * 500) {
+                continue;
+            }
+
+            if (!bestAnyTarget || distanceSq < bestAnyTarget.distanceSq) {
+                bestAnyTarget = { pos: candidatePos, distanceSq };
+            }
+
+            const isFacingTarget = facingLeft ? dx <= 60 : dx >= -60;
+            if (isFacingTarget && (!bestFacingTarget || distanceSq < bestFacingTarget.distanceSq)) {
+                bestFacingTarget = { pos: candidatePos, distanceSq };
+            }
+        }
+
+        if (bestFacingTarget) {
+            return bestFacingTarget.pos;
+        }
+        if (bestAnyTarget) {
+            return bestAnyTarget.pos;
+        }
+
+        return {
+            x: sourcePos.x + (facingLeft ? -220 : 220),
+            y: sourcePos.y
+        };
+    }
+
+    private static normalizePowerCastRelay(client: Client, info: PowerCastRelayInfo, data: Buffer): Buffer | null {
+        if (!info.hasTargetEntity) {
+            return data;
+        }
+
+        if (CombatHandler.UNSAFE_REMOTE_DIRECT_TARGET_POWER_IDS.has(info.powerId)) {
+            return null;
+        }
+
+        if (info.hasTargetPos) {
+            return data;
+        }
+
+        const levelScope = getClientLevelScope(client);
+        if (!levelScope) {
+            return null;
+        }
+
+        const sourceEntity = CombatHandler.resolvePowerCastSourceEntity(levelScope, info.sourceId, client);
+        const targetPos = CombatHandler.findSyntheticPowerCastTargetPos(levelScope, sourceEntity);
+        if (!targetPos) {
+            return null;
+        }
+
+        return CombatHandler.buildPowerCastPayload({
+            ...info,
+            hasTargetPos: true,
+            targetPos
+        });
+    }
+
+    private static parsePowerCastRelayInfo(data: Buffer): PowerCastRelayInfo | null {
+        const br = new BitReader(data);
+
+        try {
+            const sourceId = br.readMethod4();
+            const powerId = br.readMethod4();
+            const hasTargetEntity = br.readMethod15();
+            const hasTargetPos = br.readMethod15();
+            const targetPos = hasTargetPos
+                ? {
+                    x: br.readMethod24(),
+                    y: br.readMethod24()
+                }
+                : null;
+            const projectileId = br.readMethod15() ? br.readMethod4() : null;
+            const isPersistent = br.readMethod15();
+            const comboData = br.readMethod15()
+                ? {
+                    isMelee: br.readMethod15(),
+                    id: br.readMethod4()
+                }
+                : null;
+
+            return {
+                sourceId,
+                powerId,
+                hasTargetEntity,
+                hasTargetPos,
+                targetPos,
+                projectileId,
+                isPersistent,
+                comboData
+            };
+        } catch {
+            return null;
+        }
+    }
+
+    private static parsePowerHitRelayInfo(data: Buffer): PowerHitRelayInfo | null {
+        const br = new BitReader(data);
+
+        try {
+            const targetId = br.readMethod9();
+            const sourceId = br.readMethod9();
+            const damage = Math.max(0, Math.round(br.readMethod24()));
+            const powerId = br.readMethod9();
+            const animOverrideId = br.readMethod15() ? br.readMethod9() : null;
+            const effectOverrideId = br.readMethod15() ? br.readMethod9() : null;
+            const isCrit = br.readMethod15();
+
+            return {
+                targetId,
+                sourceId,
+                damage,
+                powerId,
+                animOverrideId,
+                effectOverrideId,
+                isCrit
+            };
+        } catch {
+            return null;
+        }
+    }
+
+    private static parseBuffTickDotInfo(data: Buffer): BuffTickDotInfo | null {
+        const br = new BitReader(data);
+
+        try {
+            const targetId = br.readMethod9();
+            const sourceId = br.readMethod9();
+            const powerId = br.readMethod9();
+            const rawDamage = br.readMethod45();
+            const damage = Math.max(0, Math.round(Math.abs(rawDamage)));
+            const tailBits = br.readMethod20(5);
+
+            return {
+                targetId,
+                sourceId,
+                powerId,
+                damage,
+                rawDamage,
+                tailBits
+            };
+        } catch {
+            return null;
+        }
+    }
+
+    private static updatePlayerTargetAfterHit(targetSession: Client, damage: number, preventDeath: boolean = false): PlayerHitResolution {
+        if (damage <= 0 || !targetSession.character || targetSession.clientEntID <= 0) {
+            return {
+                appliedDamage: 0,
+                killed: false
+            };
+        }
+
+        const entity = targetSession.entities.get(targetSession.clientEntID) ?? {};
+        const levelEntity = CombatHandler.resolveLevelEntity(getClientLevelScope(targetSession), targetSession.clientEntID);
+        const knownMaxHp = CombatHandler.resolvePlayerMaxHp(targetSession, entity, levelEntity);
+        const currentHp = Math.max(
+            0,
+            Math.min(
+                knownMaxHp,
+                Math.round(Number(entity.hp ?? levelEntity?.hp ?? targetSession.authoritativeCurrentHp ?? knownMaxHp))
+            )
+        );
+        if (currentHp <= 0) {
+            return {
+                appliedDamage: 0,
+                killed: Boolean(entity.dead)
+            };
+        }
+
+        const requestedDamage = Math.max(0, Math.round(damage));
+        const minHpAfterHit = preventDeath ? 1 : 0;
+        const appliedDamage = Math.max(0, Math.min(requestedDamage, currentHp - minHpAfterHit));
+        const nextHp = Math.max(minHpAfterHit, currentHp - appliedDamage);
+
+        entity.maxHp = knownMaxHp;
+        entity.hp = nextHp;
+        entity.dead = nextHp <= 0;
+        entity.entState = nextHp <= 0 ? EntityState.DEAD : EntityState.ACTIVE;
+        targetSession.entities.set(targetSession.clientEntID, entity);
+
+        if (levelEntity && typeof levelEntity === 'object') {
+            levelEntity.maxHp = knownMaxHp;
+            levelEntity.hp = nextHp;
+            levelEntity.dead = entity.dead;
+            levelEntity.entState = entity.entState;
+        }
+
+        targetSession.authoritativeMaxHp = knownMaxHp;
+        targetSession.authoritativeCurrentHp = nextHp;
+        return {
+            appliedDamage,
+            killed: entity.dead
+        };
+    }
+
+    private static updateNpcTargetAfterHit(levelName: string, targetId: number, damage: number): NpcHitResolution {
+        if (!levelName || targetId <= 0 || damage <= 0) {
+            return {
+                entity: null,
+                killed: false
+            };
+        }
+
+        const entity = CombatHandler.resolveLevelEntity(levelName, targetId);
+        if (!entity || entity.isPlayer) {
+            return {
+                entity: null,
+                killed: false
+            };
+        }
+
+        const healthState = CombatHandler.getNpcHealthState(entity);
+        if (!healthState) {
+            return {
+                entity,
+                killed: false
+            };
+        }
+
+        const wasAlive = !Boolean(entity.dead) &&
+            Number(entity.entState ?? EntityState.ACTIVE) !== EntityState.DEAD &&
+            healthState.currentHp > 0;
+        const authoritativeKill =
+            healthState.authoritativeKill &&
+            !CombatHandler.shouldDeferPowerHitKillToClient(levelName, entity);
+        const requestedDamage = Math.max(0, Math.round(damage));
+        const minHpAfterHit = authoritativeKill ? 0 : 1;
+        const appliedDamage = Math.max(0, Math.min(requestedDamage, healthState.currentHp - minHpAfterHit));
+        const nextHp = Math.max(minHpAfterHit, healthState.currentHp - appliedDamage);
+
+        CombatHandler.applyNpcHealthState(entity, healthState.maxHp, nextHp, authoritativeKill);
+
+        if (usesSharedDungeonProgress(getScopeLevelName(levelName))) {
+            noteSharedDungeonHostileState(levelName, targetId, entity);
+            LevelHandler.refreshSharedDungeonQuestProgress(levelName);
+        }
+
+        return {
+            entity,
+            killed: authoritativeKill &&
+                wasAlive &&
+                (Boolean(entity.dead) || Number(entity.entState ?? EntityState.ACTIVE) === EntityState.DEAD)
+        };
+    }
+
+    private static markEnemyDefeatProcessed(levelScope: string, entityId: number, entity: any): void {
+        if (entity && typeof entity === 'object') {
+            entity.questDefeatProcessed = true;
+        }
+
+        const scopedEntity = levelScope ? GlobalState.levelEntities.get(levelScope)?.get(entityId) : null;
+        if (scopedEntity && typeof scopedEntity === 'object') {
+            scopedEntity.questDefeatProcessed = true;
+        }
+
+        if (!levelScope) {
+            return;
+        }
+
+        for (const other of GlobalState.sessionsByToken.values()) {
+            if (getClientLevelScope(other) !== levelScope) {
+                continue;
+            }
+            const localEntity = other.entities.get(entityId);
+            if (localEntity && typeof localEntity === 'object') {
+                localEntity.questDefeatProcessed = true;
+            }
+        }
+    }
+
+    private static fireAndForgetMissionWork(client: Client, label: string, work: () => Promise<void>): void {
+        const executeWork = (): void => {
+            void work().catch((error) => {
+                console.error(`[CombatHandler] Error processing ${label}:`, error);
+            });
+        };
+
+        const hasLiveSocket = Boolean(
+            (client as Client & { socket?: { write?: unknown } }).socket?.write
+        );
+
+        if (hasLiveSocket) {
+            setImmediate(executeWork);
+            return;
+        }
+
+        executeWork();
+    }
+
+    private static handleEnemyDefeatState(
+        client: Client,
+        levelScope: string,
+        entityId: number,
+        entity: any,
+        options: { fromDestroy?: boolean; fromKillState?: boolean } = {}
+    ): void {
+        if (!entity || entity.isPlayer || Number(entity.team ?? 0) !== EntityTeam.ENEMY) {
+            return;
+        }
+
+        if (
+            !options.fromKillState &&
+            MissionHandler.shouldWaitForEnemyKillStateMissionProgress(client, entity)
+        ) {
+            return;
+        }
+
+        if (Boolean(entity.questDefeatProcessed)) {
+            return;
+        }
+
+        CombatHandler.markEnemyDefeatProcessed(levelScope, entityId, entity);
+        CombatHandler.fireAndForgetMissionWork(
+            client,
+            'enemy defeat mission progress',
+            () => MissionHandler.handleEnemyDefeatMissionProgress(client, entity)
+        );
+
+        const destroyedOwnerToken = Math.round(Number((entity as any)?.ownerToken ?? 0));
+        const authorityToken = destroyedOwnerToken > 0
+            ? destroyedOwnerToken
+            : (levelScope ? resolveSharedDungeonProgressAuthorityToken(levelScope) : 0);
+        const authorityClient = authorityToken > 0 ? GlobalState.sessionsByToken.get(authorityToken) : null;
+        const completionClient = authorityClient && areClientsInSameLevelScope(client, authorityClient)
+            ? authorityClient
+            : client;
+        CombatHandler.fireAndForgetMissionWork(
+            client,
+            'forced dungeon boss completion',
+            () => MissionHandler.handleForcedDungeonBossCompletion(completionClient, entity)
+        );
+    }
+
+    private static parseReferencedEntityIds(packetId: number, data: Buffer): number[] {
+        const refs: number[] = [];
+        const br = new BitReader(data);
+
+        try {
+            switch (packetId) {
+                case 0x09: {
+                    refs.push(br.readMethod9());
+                    break;
+                }
+                case 0x0A: {
+                    refs.push(br.readMethod9());
+                    refs.push(br.readMethod9());
+                    break;
+                }
+                case 0x0B:
+                case 0x0C:
+                    refs.push(br.readMethod9());
+                    break;
+                case 0x0E:
+                    refs.push(br.readMethod9());
+                    refs.push(br.readMethod9());
+                    break;
+                default:
+                    break;
+            }
+        } catch {
+            return [];
+        }
+
+        return Array.from(new Set(refs.filter((id) => Number.isFinite(id) && id > 0)));
+    }
+
+    private static maybeRecordNpcContribution(levelScope: string, targetId: number, sourceId: number, damage: number, fallbackClient: Client): void {
+        if (!levelScope || targetId <= 0 || sourceId <= 0 || damage <= 0) {
+            return;
+        }
+
+        const targetEntity = CombatHandler.resolveLevelEntity(levelScope, targetId);
+        if (!targetEntity || targetEntity.isPlayer || Number(targetEntity.team ?? 0) !== 2) {
+            return;
+        }
+
+        const sourceEntity = CombatHandler.resolveLevelEntity(levelScope, sourceId);
+        const summonerId = Number(sourceEntity?.summonerId ?? 0);
+        const ownerToken = Number(sourceEntity?.ownerToken ?? 0);
+
+        const sourceSession =
+            (fallbackClient.clientEntID === sourceId ? fallbackClient : null) ??
+            CombatHandler.findPlayerSessionByEntityId(sourceId) ??
+            (fallbackClient.clientEntID === summonerId ? fallbackClient : null) ??
+            CombatHandler.findPlayerSessionByEntityId(summonerId) ??
+            (ownerToken > 0 ? GlobalState.sessionsByToken.get(ownerToken) ?? null : null);
+        if (!sourceSession || !sourceSession.playerSpawned || getClientLevelScope(sourceSession) !== levelScope) {
+            return;
+        }
+
+        targetEntity.playerDamageContributed = true;
+        CombatHandler.recordContribution(levelScope, targetId, sourceSession, damage);
+    }
+
+    private static resolveCombatSourceSession(levelScope: string, sourceId: number, fallbackClient: Client): Client | null {
+        if (!levelScope || sourceId <= 0) {
+            return null;
+        }
+
+        const sourceEntity = CombatHandler.resolveLevelEntity(levelScope, sourceId);
+        const summonerId = Number(sourceEntity?.summonerId ?? 0);
+        const ownerToken = Number(sourceEntity?.ownerToken ?? 0);
+
+        const sourceSession =
+            (fallbackClient.clientEntID === sourceId ? fallbackClient : null) ??
+            CombatHandler.findPlayerSessionByEntityId(sourceId) ??
+            (fallbackClient.clientEntID === summonerId ? fallbackClient : null) ??
+            CombatHandler.findPlayerSessionByEntityId(summonerId) ??
+            (ownerToken > 0 ? GlobalState.sessionsByToken.get(ownerToken) ?? null : null);
+        if (!sourceSession || !sourceSession.playerSpawned || getClientLevelScope(sourceSession) !== levelScope) {
+            return null;
+        }
+
+        return sourceSession;
+    }
+
+    private static shouldSuppressForeignOwnedHit(
+        client: Client,
+        sourceSession: Client | null,
+        isHostileNpcSource: boolean
+    ): boolean {
+        return Boolean(sourceSession && sourceSession !== client && !isHostileNpcSource);
+    }
+
+    static async handlePowerCast(client: Client, data: Buffer): Promise<void> {
+        if (LevelHandler.isGoblinRiverBossIntroLocked(client)) {
+            return;
+        }
+        const info = CombatHandler.parsePowerCastRelayInfo(data);
+        if (!info) {
+            return;
+        }
+
+        const aliasedSourceId = EntityHandler.resolveEntityAlias(client, info.sourceId);
+        if (aliasedSourceId !== info.sourceId) {
+            info.sourceId = aliasedSourceId;
+            data = CombatHandler.buildPowerCastPayload(info);
+        }
+
+        const levelScope = getClientLevelScope(client);
+        if (CombatHandler.shouldSuppressCutsceneHostileCombat(client, levelScope, info.sourceId)) {
+            return;
+        }
+
+        const sourceSession = CombatHandler.resolveCombatSourceSession(levelScope, info.sourceId, client);
+        const sourceEntity = CombatHandler.resolvePowerCastSourceEntity(levelScope, info.sourceId, client);
+        if (sourceSession) {
+            noteDungeonRunCast(sourceSession, {
+                sourceId: info.sourceId,
+                powerId: info.powerId,
+                hasTargetEntity: info.hasTargetEntity,
+                hasTargetPos: info.hasTargetPos,
+                projectileId: info.projectileId,
+                isPersistent: info.isPersistent,
+                comboData: info.comboData
+            });
+        }
+
+        const relayPayload = CombatHandler.normalizePowerCastRelay(client, info, data);
+        if (!relayPayload) {
+            return;
+        }
+
+        CombatHandler.broadcastCombatPacket(client, 0x09, relayPayload, {
+            referencedEntityIds: CombatHandler.parseReferencedEntityIds(0x09, relayPayload)
+        });
+        const relayInfo = CombatHandler.parsePowerCastRelayInfo(relayPayload) ?? info;
+        CombatHandler.applyFireBrandPiercingCastDamage(client, levelScope, relayInfo, sourceSession, sourceEntity);
+    }
+
+    static async handlePowerHit(client: Client, data: Buffer): Promise<void> {
+        if (LevelHandler.isGoblinRiverBossIntroLocked(client)) {
+            return;
+        }
+        const parsedInfo = CombatHandler.parsePowerHitRelayInfo(data);
+        if (!parsedInfo) {
+            return;
+        }
+        const info = CombatHandler.resolveClientEntityAliases(client, parsedInfo);
+
+        const { targetId, sourceId, damage } = info;
+        const currentLevel = client.currentLevel;
+        const levelScope = getClientLevelScope(client);
+        if (CombatHandler.shouldSuppressCutsceneHostileCombat(client, levelScope, sourceId)) {
+            return;
+        }
+        const targetEntity = CombatHandler.resolveLevelEntity(levelScope, targetId);
+        const sourceEntity = CombatHandler.resolveLevelEntity(levelScope, sourceId);
+        const isHostileNpcSource = Boolean(
+            sourceEntity &&
+            !sourceEntity.isPlayer &&
+            Number(sourceEntity.team ?? 0) === EntityTeam.ENEMY
+        );
+        if (targetEntity && !targetEntity.isPlayer && Boolean(targetEntity.untargetable)) {
+            return;
+        }
+
+        const sourceSession = CombatHandler.resolveCombatSourceSession(levelScope, sourceId, client);
+        if (CombatHandler.shouldSuppressForeignOwnedHit(client, sourceSession, isHostileNpcSource)) {
+            return;
+        }
+        if (CombatHandler.shouldSuppressDuplicateFireBrandThirdShotHit(info, levelScope)) {
+            return;
+        }
+        if (
+            info.powerId === CombatHandler.FIREBRAND_PIERCING_SHOT_POWER_ID &&
+            CombatHandler.didRecentlyApplyFireBrandPiercingCastDamage(levelScope, sourceId)
+        ) {
+            return;
+        }
+
+        if (client.currentLevel === 'CraftTownTutorial' && client.keepTutorialState) {
+            LevelHandler.checkCraftTownTutorialBossHealth(client, targetId, damage);
+        }
+
+        if (damage > 0) {
+            CombatHandler.noteCombatInteraction(levelScope, sourceId, targetId, client);
+        }
+
+        CombatHandler.maybeRecordNpcContribution(levelScope, targetId, sourceId, damage, client);
+        if (
+            sourceSession &&
+            targetEntity &&
+            !targetEntity.isPlayer &&
+            Number(targetEntity.team ?? 0) === EntityTeam.ENEMY &&
+            damage > 0
+        ) {
+            noteDungeonRunHit(sourceSession, {
+                sourceId,
+                targetId,
+                targetEntity,
+                damage
+            });
+        }
+
+        let relayDamage = damage;
+        const targetSession = CombatHandler.findPlayerSessionByEntityId(targetId);
+        if (targetSession && areClientsInSameLevelScope(client, targetSession)) {
+            const resolution = CombatHandler.updatePlayerTargetAfterHit(targetSession, damage);
+            relayDamage = resolution.appliedDamage;
+
+            if (resolution.appliedDamage > 0 && !isHostileNpcSource) {
+                CombatHandler.broadcastPlayerHpDelta(targetSession, -resolution.appliedDamage);
+            }
+
+            if (resolution.killed) {
+                CombatHandler.armBossRegenForPlayerDeath(targetSession);
+                CombatHandler.broadcastPlayerState(targetSession, EntityState.DEAD, isHostileNpcSource);
+                EquipmentHandler.broadcastGearChange(targetSession, true);
+            }
+        } else {
+            const deferDungeonCompletionUntilDestroy = Boolean(
+                targetEntity &&
+                !targetEntity.isPlayer &&
+                Number(targetEntity.team ?? 0) === EntityTeam.ENEMY &&
+                MissionHandler.shouldProcessEnemyKillStateDungeonCompletion(client, targetEntity)
+            );
+            const resolution = CombatHandler.updateNpcTargetAfterHit(levelScope, targetId, damage);
+            if (resolution.killed && resolution.entity && !deferDungeonCompletionUntilDestroy) {
+                CombatHandler.handleEnemyDefeatState(sourceSession ?? client, levelScope, targetId, resolution.entity);
+            }
+        }
+
+        const displayRelayDamage = CombatHandler.clampRelayPowerHitDamage(relayDamage);
+        const relayPayload = displayRelayDamage === damage && info === parsedInfo
+            ? data
+            : CombatHandler.buildPowerHitPayload(info, displayRelayDamage);
+        if (isHostileNpcSource) {
+            const excludeLocalVictim = targetSession === client ? client : null;
+            CombatHandler.broadcastEntityViewPacket(levelScope, sourceEntity, 0x0A, relayPayload, [targetId, sourceId], excludeLocalVictim);
+            return;
+        }
+
+        CombatHandler.broadcastCombatPacket(client, 0x0A, relayPayload, {
+            referencedEntityIds: [targetId, sourceId]
+        });
+    }
+
+    static async handleProjectileExplode(client: Client, data: Buffer): Promise<void> {
+        if (LevelHandler.isGoblinRiverBossIntroLocked(client)) {
+            return;
+        }
+        if (LevelHandler.isDungeonCutsceneCombatLocked(client)) {
+            return;
+        }
+        CombatHandler.broadcastCombatPacket(client, 0x0E, data, {
+            referencedEntityIds: CombatHandler.parseReferencedEntityIds(0x0E, data)
+        });
+    }
+
+    static async handleEntityDestroy(client: Client, data: Buffer): Promise<void> {
+        const br = new BitReader(data);
+        const rawEntityId = br.readMethod9();
+        const entityId = EntityHandler.resolveEntityAlias(client, rawEntityId);
+        const destroyPayload = rawEntityId === entityId
+            ? data
+            : (() => {
+                const bb = new BitBuffer(false);
+                bb.writeMethod4(entityId);
+                bb.writeMethod15(true);
+                return bb.toBuffer();
+            })();
+        const levelName = client.currentLevel;
+        const levelScope = getClientLevelScope(client);
+        const destroyedEntity =
+            client.entities.get(entityId) ??
+            (levelScope ? GlobalState.levelEntities.get(levelScope)?.get(entityId) : null);
+        if (EntityHandler.isHomeDummyEntity(destroyedEntity)) {
+            destroyedEntity.entState = EntityState.ACTIVE;
+            destroyedEntity.dead = false;
+            destroyedEntity.healthDelta = 0;
+            destroyedEntity.health_delta = 0;
+            destroyedEntity.hp = Math.max(
+                1,
+                Math.round(Number(destroyedEntity.maxHp ?? 0)) || CombatHandler.estimateHostileMaxHp(destroyedEntity)
+            );
+            if (levelScope) {
+                const scopedEntity = GlobalState.levelEntities.get(levelScope)?.get(entityId);
+                if (scopedEntity && scopedEntity !== destroyedEntity) {
+                    scopedEntity.entState = EntityState.ACTIVE;
+                    scopedEntity.dead = false;
+                    scopedEntity.healthDelta = 0;
+                    scopedEntity.health_delta = 0;
+                    scopedEntity.hp = destroyedEntity.hp;
+                }
+            }
+            EntityHandler.sendEntity(client, destroyedEntity);
+            return;
+        }
+        const contributionSnapshot = destroyedEntity && !destroyedEntity.isPlayer && Number(destroyedEntity.team ?? 0) === EntityTeam.ENEMY
+            ? CombatHandler.getContributionSnapshot(levelScope, entityId)
+            : null;
+        const shouldMirrorClientSpawnEntity = Boolean(
+            levelName &&
+            CombatHandler.shouldMirrorClientSpawnEntityToParty(levelName, destroyedEntity)
+        );
+        const shouldRelayDestroy = EntityHandler.shouldRelayEntityToOtherClients(levelName, destroyedEntity);
+        if (destroyedEntity && contributionSnapshot?.contributors?.length) {
+            destroyedEntity.clientDefeatVerified = true;
+        }
+
+        const shouldProcessDefeatState = Boolean(
+            destroyedEntity &&
+            !destroyedEntity.isPlayer &&
+            Number(destroyedEntity.team ?? 0) === EntityTeam.ENEMY &&
+            !MissionHandler.shouldIgnoreUnverifiedDungeonBossDefeat(levelName, destroyedEntity)
+        );
+
+        if (levelName === 'CraftTownTutorial' && client.keepTutorialState) {
+            const entityName = String(destroyedEntity?.name ?? '');
+            if (entityName === 'GoblinShamanHood' || entityName === 'IntroGoblinShamanHood') {
+                client.keepTutorialState.bossDefeated = true;
+                client.keepTutorialState.helperWaveActiveIds = [];
+                clearKeepTutorialTimers(client.keepTutorialState);
+            } else if (entityName === 'GoblinDagger') {
+                LevelHandler.noteCraftTownTutorialHelperDestroyed(client, entityId);
+            }
+        }
+
+        client.entities.delete(rawEntityId);
+        client.entities.delete(entityId);
+
+        if (levelScope) {
+            if (usesSharedDungeonProgress(getScopeLevelName(levelScope)) && destroyedEntity) {
+                noteSharedDungeonHostileDestroyed(levelScope, entityId, destroyedEntity);
+            }
+            const levelMap = GlobalState.levelEntities.get(levelScope);
+            levelMap?.delete(entityId);
+            if (levelMap && levelMap.size === 0) {
+                GlobalState.levelEntities.delete(levelScope);
+            }
+            if (contributionSnapshot?.contributors?.length) {
+                noteDungeonRunKill(levelScope, contributionSnapshot.contributors, entityId, destroyedEntity);
+            }
+            CombatHandler.noteEntityDestroyed(levelScope, entityId);
+            EntityHandler.forgetKnownEntity(levelName, entityId, client.levelInstanceId);
+            if (usesSharedDungeonProgress(getScopeLevelName(levelScope)) && destroyedEntity) {
+                LevelHandler.refreshSharedDungeonQuestProgress(levelScope);
+            }
+        }
+
+        if (
+            shouldProcessDefeatState &&
+            destroyedEntity &&
+            !destroyedEntity.isPlayer &&
+            Number(destroyedEntity.team ?? 0) === EntityTeam.ENEMY
+        ) {
+            CombatHandler.handleEnemyDefeatState(client, levelScope, entityId, destroyedEntity, { fromDestroy: true });
+        }
+
+        if (shouldProcessDefeatState && destroyedEntity && !destroyedEntity.isPlayer) {
+            const authorityToken = resolveSharedDungeonProgressAuthorityToken(levelScope);
+            const authorityClient = authorityToken > 0 ? GlobalState.sessionsByToken.get(authorityToken) : null;
+            const completionClient = authorityClient && areClientsInSameLevelScope(client, authorityClient)
+                ? authorityClient
+                : client;
+            CombatHandler.fireAndForgetMissionWork(
+                client,
+                'forced dungeon objective completion',
+                () => MissionHandler.handleForcedDungeonObjectiveCompletion(completionClient, destroyedEntity)
+            );
+        }
+
+        if (shouldRelayDestroy) {
+            CombatHandler.broadcastToSameLevel(levelScope, 0x0D, destroyPayload, [], client);
+        } else if (shouldMirrorClientSpawnEntity) {
+            CombatHandler.relayPartyLocalEntityDefeat(client, levelScope, entityId);
+        }
+    }
+
+    static handleRequestRespawn(client: Client, data: Buffer): void {
+        const br = new BitReader(data);
+        let usePotion = br.readMethod15();
+        const nowMs = Date.now();
+        const hadPendingRespawn = Boolean(client.pendingRespawnRequest);
+        if (usePotion) {
+            usePotion = CombatHandler.tryConsumeRespawnPotion(client);
+        }
+
+        if (!usePotion && !hadPendingRespawn) {
+            noteDungeonRunDeath(client);
+            client.processedRewardSources.clear();
+            CombatHandler.clearLevelEnemyRewardTrackingForRespawn(client);
+            CombatHandler.notePlayerDeathState(client);
+        }
+
+        if (!CombatHandler.hasFreshRespawnCombatStats(client, nowMs)) {
+            CombatHandler.deferRespawnResponseForCombatStats(client, usePotion, nowMs);
+            return;
+        }
+
+        CombatHandler.sendRespawnResponse(client, usePotion);
+    }
+
+    static handleRespawnBroadcast(client: Client, data: Buffer): void {
+        const br = new BitReader(data);
+        const entId = br.readMethod9();
+        const clientHealAmount = Math.max(0, Math.round(br.readMethod24()));
+        const usedPotion = br.readMethod15();
+        if (usedPotion) {
+            CombatHandler.tryConsumeRespawnPotion(client);
+        }
+
+        const isSelfRespawn = entId === client.clientEntID;
+        const healAmount = isSelfRespawn
+            ? Math.max(clientHealAmount, CombatHandler.getRespawnHealAmount(client))
+            : clientHealAmount;
+
+        const ent = client.entities.get(entId);
+        if (ent) {
+            ent.dead = false;
+            ent.entState = EntityState.ACTIVE;
+            ent.hp = healAmount;
+            ent.maxHp = Math.max(Math.round(Number(ent.maxHp ?? 0)), healAmount);
+            ent.lastCombatActivityAt = 0;
+            ent.lastCombatRegenTickAt = 0;
+        }
+
+        if (client.currentLevel) {
+            const levelEntity = CombatHandler.resolveLevelEntity(getClientLevelScope(client), entId);
+            if (levelEntity && typeof levelEntity === 'object') {
+                levelEntity.dead = false;
+                levelEntity.entState = EntityState.ACTIVE;
+                levelEntity.hp = healAmount;
+                levelEntity.maxHp = Math.max(Math.round(Number(levelEntity.maxHp ?? 0)), healAmount);
+                levelEntity.lastCombatActivityAt = 0;
+                levelEntity.lastCombatRegenTickAt = 0;
+            }
+        }
+
+        const levelScope = getClientLevelScope(client);
+        if (usesSharedDungeonProgress(getScopeLevelName(levelScope))) {
+            const levelEntity = CombatHandler.resolveLevelEntity(levelScope, entId);
+            if (levelEntity && !levelEntity.isPlayer) {
+                noteSharedDungeonHostileState(levelScope, entId, levelEntity);
+                LevelHandler.refreshSharedDungeonQuestProgress(levelScope);
+            }
+        }
+
+        if (entId === client.clientEntID) {
+            client.authoritativeCurrentHp = healAmount;
+            client.authoritativeMaxHp = Math.max(client.authoritativeMaxHp, healAmount);
+            client.lastCombatActivityAt = 0;
+            client.lastCombatRegenTickAt = 0;
+            CombatHandler.clearEnemyDeathRegenArm(client);
+            const facingLeft = Boolean(ent?.facingLeft ?? false);
+            const statePayload = CombatHandler.buildEntityStatePayload(client.clientEntID, EntityState.ACTIVE, facingLeft);
+            CombatHandler.broadcastToSameLevel(getClientLevelScope(client), 0x07, statePayload, [client.clientEntID], client);
+            EquipmentHandler.broadcastGearChange(client, true);
+        }
+
+        const bb = new BitBuffer(false);
+        bb.writeMethod4(entId);
+        bb.writeMethod24(healAmount);
+        CombatHandler.broadcastToSameLevel(getClientLevelScope(client), 0x82, bb.toBuffer(), [entId], client);
+    }
+
+    static async handleBuffTickDot(client: Client, data: Buffer): Promise<void> {
+        const info = CombatHandler.parseBuffTickDotInfo(data);
+        if (!info) {
+            CombatHandler.broadcastCombatPacket(client, 0x79, data);
+            return;
+        }
+
+        const rawTargetId = info.targetId;
+        const rawSourceId = info.sourceId;
+        info.targetId = EntityHandler.resolveEntityAlias(client, rawTargetId);
+        info.sourceId = EntityHandler.resolveEntityAlias(client, rawSourceId);
+
+        const { targetId, sourceId, damage } = info;
+        const levelScope = getClientLevelScope(client);
+        const targetEntity = CombatHandler.resolveLevelEntity(levelScope, targetId);
+        const sourceEntity = CombatHandler.resolveLevelEntity(levelScope, sourceId);
+        const isHostileNpcSource = Boolean(
+            sourceEntity &&
+            !sourceEntity.isPlayer &&
+            Number(sourceEntity.team ?? 0) === EntityTeam.ENEMY
+        );
+        if (targetEntity && !targetEntity.isPlayer && Boolean(targetEntity.untargetable)) {
+            return;
+        }
+
+        const sourceSession = CombatHandler.resolveCombatSourceSession(levelScope, sourceId, client);
+        if (CombatHandler.shouldSuppressForeignOwnedHit(client, sourceSession, isHostileNpcSource)) {
+            return;
+        }
+
+        if (damage > 0) {
+            CombatHandler.noteCombatInteraction(levelScope, sourceId, targetId, client);
+        }
+
+        CombatHandler.maybeRecordNpcContribution(levelScope, targetId, sourceId, damage, client);
+        if (
+            sourceSession &&
+            targetEntity &&
+            !targetEntity.isPlayer &&
+            Number(targetEntity.team ?? 0) === EntityTeam.ENEMY &&
+            damage > 0
+        ) {
+            noteDungeonRunHit(sourceSession, {
+                sourceId,
+                targetId,
+                targetEntity,
+                damage
+            });
+        }
+
+        const deferDungeonCompletionUntilDestroy = Boolean(
+            targetEntity &&
+            !targetEntity.isPlayer &&
+            Number(targetEntity.team ?? 0) === EntityTeam.ENEMY &&
+            MissionHandler.shouldProcessEnemyKillStateDungeonCompletion(client, targetEntity)
+        );
+        const resolution = CombatHandler.updateNpcTargetAfterHit(levelScope, targetId, damage);
+        if (resolution.killed && resolution.entity && !deferDungeonCompletionUntilDestroy) {
+            CombatHandler.handleEnemyDefeatState(sourceSession ?? client, levelScope, targetId, resolution.entity);
+        }
+
+        const relayPayload = info.targetId === rawTargetId && info.sourceId === rawSourceId
+            ? data
+            : CombatHandler.buildBuffTickDotPayload(info);
+
+        CombatHandler.broadcastCombatPacket(client, 0x79, relayPayload, {
+            referencedEntityIds: [targetId, sourceId]
+        });
+    }
+
+    static async handleAddBuff(client: Client, data: Buffer): Promise<void> {
+        CombatHandler.broadcastCombatPacket(client, 0x0B, data, {
+            referencedEntityIds: CombatHandler.parseReferencedEntityIds(0x0B, data)
+        });
+    }
+
+    static async handleRemoveBuff(client: Client, data: Buffer): Promise<void> {
+        CombatHandler.broadcastCombatPacket(client, 0x0C, data, {
+            referencedEntityIds: CombatHandler.parseReferencedEntityIds(0x0C, data)
+        });
+    }
+}

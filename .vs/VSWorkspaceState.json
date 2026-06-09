@@ -1,0 +1,10 @@
+{
+  "ExpandedNodes": [
+    "",
+    "\\src",
+    "\\src\\server",
+    "\\src\\server\\handlers"
+  ],
+  "SelectedNode": "\\src\\server\\handlers\\EntityHandler.ts",
+  "PreviewInSolutionExplorer": false
+}
