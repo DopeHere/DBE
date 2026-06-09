@@ -241,37 +241,112 @@ export class EntityHandler {
     }
 
     private static findBestSharedClientSpawnCanonicalMatch(
-        levelName: string, levelMap: Map<number, any>, partyId: number, roomId: number, entity: any, excludedOwnerToken: number, requireSharedRoom: boolean
+        levelName: string,
+        levelMap: Map<number, any>,
+        partyId: number,
+        roomId: number,
+        entity: any,
+        requireSharedRoom: boolean
     ): any | null {
         const targetName = EntityHandler.normalizeIdentityName(entity?.name);
         const targetTeam = Number(entity?.team ?? 0);
+
         let bestMatch: any | null = null;
         let bestDistanceSq = Number.POSITIVE_INFINITY;
 
         for (const candidate of levelMap.values()) {
-            if (!EntityHandler.isSharedClientSpawnRegionActor(levelName, candidate)) continue;
-            if (Number(candidate?.ownerToken ?? 0) === excludedOwnerToken) continue;
-            if (requireSharedRoom && !sharesRoomIds(roomId, Number(candidate?.roomId ?? -1))) continue;
-            if (EntityHandler.normalizeIdentityName(candidate?.name) !== targetName) continue;
-            if (Number(candidate?.team ?? 0) !== targetTeam) continue;
+            if (
+                !EntityHandler.isSharedClientSpawnRegionActor(
+                    levelName,
+                    candidate
+                )
+            ) {
+                continue;
+            }
 
-            const dx = Number(candidate?.x ?? 0) - Number(entity?.x ?? 0);
-            const dy = Number(candidate?.y ?? 0) - Number(entity?.y ?? 0);
-            const distanceSq = (dx * dx) + (dy * dy);
+            const candidatePartyId = Number(
+                candidate?.ownerPartyId ?? 0
+            );
+
+            if (
+                partyId > 0 &&
+                candidatePartyId > 0 &&
+                candidatePartyId !== partyId
+            ) {
+                continue;
+            }
+
+            if (
+                requireSharedRoom &&
+                !sharesRoomIds(
+                    roomId,
+                    Number(candidate?.roomId ?? -1)
+                )
+            ) {
+                continue;
+            }
+
+            if (
+                EntityHandler.normalizeIdentityName(candidate?.name) !==
+                targetName
+            ) {
+                continue;
+            }
+
+            if (
+                Number(candidate?.team ?? 0) !== targetTeam
+            ) {
+                continue;
+            }
+
+            const dx =
+                Number(candidate?.x ?? 0) -
+                Number(entity?.x ?? 0);
+
+            const dy =
+                Number(candidate?.y ?? 0) -
+                Number(entity?.y ?? 0);
+
+            const distanceSq = dx * dx + dy * dy;
+
             if (distanceSq < bestDistanceSq) {
                 bestDistanceSq = distanceSq;
                 bestMatch = candidate;
             }
         }
+
         return bestMatch;
     }
 
     private static findSharedClientSpawnCanonicalMatch(
-        levelName: string, levelMap: Map<number, any>, partyId: number, roomId: number, entity: any, excludedOwnerToken: number
+        levelName: string,
+        levelMap: Map<number, any>,
+        partyId: number,
+        roomId: number,
+        entity: any
     ): any | null {
-        const exactRoomMatch = EntityHandler.findBestSharedClientSpawnCanonicalMatch(levelName, levelMap, partyId, roomId, entity, excludedOwnerToken, true);
-        if (exactRoomMatch) return exactRoomMatch;
-        return EntityHandler.findBestSharedClientSpawnCanonicalMatch(levelName, levelMap, partyId, roomId, entity, excludedOwnerToken, false);
+        const exactRoomMatch =
+            EntityHandler.findBestSharedClientSpawnCanonicalMatch(
+                levelName,
+                levelMap,
+                partyId,
+                roomId,
+                entity,
+                true
+            );
+
+        if (exactRoomMatch) {
+            return exactRoomMatch;
+        }
+
+        return EntityHandler.findBestSharedClientSpawnCanonicalMatch(
+            levelName,
+            levelMap,
+            partyId,
+            roomId,
+            entity,
+            false
+        );
     }
 
     private static suppressDuplicateSharedClientSpawn(
@@ -288,7 +363,7 @@ export class EntityHandler {
         }
 
         const roomId = Number.isFinite(Number(entity?.roomId)) ? Number(entity.roomId) : -1;
-        const canonical = EntityHandler.findSharedClientSpawnCanonicalMatch(levelName, levelMap, partyId, roomId, entity, client.token);
+        const canonical = EntityHandler.findSharedClientSpawnCanonicalMatch(levelName, levelMap, partyId, roomId, entity);
 
         if (!canonical) {
             // If a follower spawns something and we don't yet find a canonical match,
@@ -493,17 +568,36 @@ export class EntityHandler {
         return EntityHandler.shouldRelayEntityToOtherClients(levelName, entity);
     }
 
-    private static canClientUsePartySharedClientSpawnEntity(client: Client, entity: any): boolean {
-        if (!client.playerSpawned || !client.currentLevel || !entity?.clientSpawned || entity?.isPlayer) return false;
-        if (!EntityHandler.isPartySharedClientSpawnHostile(client.currentLevel, entity)) return false;
+    private static canClientUsePartySharedClientSpawnEntity(
+        client: Client,
+        entity: any
+    ): boolean {
+        if (
+            !client.playerSpawned ||
+            !client.currentLevel ||
+            !entity?.clientSpawned ||
+            entity?.isPlayer
+        ) {
+            return false;
+        }
+
+        if (
+            !EntityHandler.isPartySharedClientSpawnHostile(
+                client.currentLevel,
+                entity
+            )
+        ) {
+            return false;
+        }
 
         const clientPartyId = getPartyIdForClient(client);
-        const ownerPartyId = Number(entity.ownerPartyId ?? 0);
+        const ownerPartyId = Number(entity?.ownerPartyId ?? 0);
 
-        // Membrii unui Party au acces garantat la monstrii din zona comuna
-        if (clientPartyId > 0 && ownerPartyId > 0 && clientPartyId === ownerPartyId) return true;
-
-        return true;
+        return (
+            clientPartyId > 0 &&
+            ownerPartyId > 0 &&
+            clientPartyId === ownerPartyId
+        );
     }
 
     private static rememberEntityKnown(client: Client, levelName: string | null | undefined, entity: any): void {
@@ -1134,32 +1228,80 @@ export class EntityHandler {
 
     static removeOwnedEntities(client: Client): number[] {
         const levelName = client.currentLevel;
-        if (!levelName) return [];
+
+        if (!levelName) {
+            return [];
+        }
+
         const removedEntityIds = new Set<number>();
         const removedEntityProps = new Map<number, any>();
-        const levelMap = EntityHandler.getLevelMap(levelName, client.levelInstanceId);
-        const charNameNorm = EntityHandler.normalizeIdentityName(client.character?.name);
+
+        const levelMap = EntityHandler.getLevelMap(
+            levelName,
+            client.levelInstanceId
+        );
+
+        const charNameNorm =
+            EntityHandler.normalizeIdentityName(
+                client.character?.name
+            );
 
         if (levelMap) {
-            for (const [entityId, entityProps] of Array.from(levelMap.entries())) {
-                const entityNameNorm = EntityHandler.normalizeIdentityName(entityProps?.name);
-                const isOwnedPlayer = Boolean(entityProps?.isPlayer) && ((client.clientEntID > 0 && entityId === client.clientEntID) || (charNameNorm && entityNameNorm === charNameNorm));
-                const isOwnedClientSpawn = Boolean(entityProps?.clientSpawned) && Number(entityProps?.ownerToken ?? 0) === client.token;
+            for (const [entityId, entityProps] of Array.from(
+                levelMap.entries()
+            )) {
+                const entityNameNorm =
+                    EntityHandler.normalizeIdentityName(
+                        entityProps?.name
+                    );
 
-                if (isOwnedPlayer || isOwnedClientSpawn) {
+                const isOwnedPlayer =
+                    Boolean(entityProps?.isPlayer) &&
+                    (
+                        (
+                            client.clientEntID > 0 &&
+                            entityId === client.clientEntID
+                        ) ||
+                        (
+                            charNameNorm &&
+                            entityNameNorm === charNameNorm
+                        )
+                    );
+
+                if (isOwnedPlayer) {
                     levelMap.delete(entityId);
                     removedEntityIds.add(entityId);
-                    removedEntityProps.set(entityId, entityProps);
+                    removedEntityProps.set(
+                        entityId,
+                        entityProps
+                    );
                 }
             }
-            if (levelMap.size === 0) GlobalState.levelEntities.delete(getClientLevelScope(client));
+
+            if (levelMap.size === 0) {
+                GlobalState.levelEntities.delete(
+                    getClientLevelScope(client)
+                );
+            }
         }
 
-        if (client.playerSpawned && client.clientEntID > 0) removedEntityIds.add(client.clientEntID);
+        if (
+            client.playerSpawned &&
+            client.clientEntID > 0
+        ) {
+            removedEntityIds.add(client.clientEntID);
+        }
 
         for (const entityId of removedEntityIds) {
-            EntityHandler.broadcastDestroyEntity(levelName, entityId, client, client.levelInstanceId, removedEntityProps.get(entityId));
+            EntityHandler.broadcastDestroyEntity(
+                levelName,
+                entityId,
+                client,
+                client.levelInstanceId,
+                removedEntityProps.get(entityId)
+            );
         }
+
         return Array.from(removedEntityIds);
     }
 
@@ -1182,18 +1324,67 @@ export class EntityHandler {
         }, 2500);
     }
 
-    private static sendExistingVisibleClientSpawnEntitiesToJoiner(joiner: Client): void {
-        if (!joiner.currentLevel) return;
-        const levelMap = EntityHandler.getLevelMapForClient(joiner);
-        if (!levelMap) return;
+    private static sendExistingVisibleClientSpawnEntitiesToJoiner(
+        joiner: Client
+    ): void {
+        if (!joiner.currentLevel) {
+            return;
+        }
+
+        const levelMap =
+            EntityHandler.getLevelMapForClient(joiner);
+
+        if (!levelMap) {
+            return;
+        }
+
+        const joinerPartyId =
+            getPartyIdForClient(joiner);
 
         for (const [entityId, entityProps] of levelMap.entries()) {
-            if (entityId <= 0 || entityProps?.isPlayer || !entityProps?.clientSpawned) continue;
-            if (joiner.knownEntityIds.has(entityId)) continue;
-            if (EntityHandler.isEntityDead(entityProps)) continue;
 
-            const safeSnapshot = { ...entityProps, summonerId: 0, powerId: 0 };
-            EntityHandler.sendEntity(joiner, safeSnapshot);
+            if (
+                entityId <= 0 ||
+                entityProps?.isPlayer ||
+                !entityProps?.clientSpawned
+            ) {
+                continue;
+            }
+
+            const ownerPartyId = Number(
+                entityProps?.ownerPartyId ?? 0
+            );
+
+            if (
+                joinerPartyId > 0 &&
+                ownerPartyId > 0 &&
+                ownerPartyId !== joinerPartyId
+            ) {
+                continue;
+            }
+
+            if (
+                joiner.knownEntityIds.has(entityId)
+            ) {
+                continue;
+            }
+
+            if (
+                EntityHandler.isEntityDead(entityProps)
+            ) {
+                continue;
+            }
+
+            const safeSnapshot = {
+                ...entityProps,
+                summonerId: 0,
+                powerId: 0
+            };
+
+            EntityHandler.sendEntity(
+                joiner,
+                safeSnapshot
+            );
         }
     }
 
