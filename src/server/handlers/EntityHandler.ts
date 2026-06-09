@@ -56,6 +56,8 @@ export class EntityHandler {
         'GoblinRiverDungeonHard'
     ]);
     private static craftTownTutorialHelperIdsCache: Set<number> | null = null;
+    // Keyed by `${levelScope}:${entityId}` -> timeout handle
+    private static pendingFollowerSpawnRetry: Map<string, any> = new Map();
 
     private static normalizeIdentityName(value: unknown): string {
         return String(value ?? '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
@@ -289,9 +291,51 @@ export class EntityHandler {
         const canonical = EntityHandler.findSharedClientSpawnCanonicalMatch(levelName, levelMap, partyId, roomId, entity, client.token);
 
         if (!canonical) {
-            // Daca followerul incearca sa spawneze ceva si nu gasim pereche, II DISTRUGEM clona oricum!
+            // If a follower spawns something and we don't yet find a canonical match,
+            // schedule a short retry instead of destroying immediately. This reduces
+            // races where the leader's canonical spawn hasn't been processed yet.
             if (partyId > 0 && !isClientPartyLeader(client)) {
-                client.send(0x0D, EntityHandler.buildDestroyEntityPayload(entity.id));
+                try {
+                    const levelScope = getClientLevelScope(client) || '';
+                    const retryKey = `${levelScope}:${Math.max(0, Math.round(Number(entity?.id ?? 0) || 0))}`;
+                    if (!EntityHandler.pendingFollowerSpawnRetry.has(retryKey)) {
+                        const token = client.token;
+                        const delayMs = EntityHandler.CLIENT_SPAWN_JOINER_SEED_DELAYS_MS.length > 1 ? EntityHandler.CLIENT_SPAWN_JOINER_SEED_DELAYS_MS[1] : 150;
+                        const timer = setTimeout(() => {
+                            try {
+                                const session = GlobalState.sessionsByToken.get(token);
+                                if (!session) {
+                                    EntityHandler.pendingFollowerSpawnRetry.delete(retryKey);
+                                    return;
+                                }
+
+                                const levelMapNow = EntityHandler.getLevelMap(levelName, client.levelInstanceId);
+                                const canonicalNow = levelMapNow ? EntityHandler.findSharedClientSpawnCanonicalMatch(levelName!, levelMapNow, partyId, Number(entity?.roomId ?? -1), entity, client.token) : null;
+
+                                // If we found a canonical, destroy the follower clone and send canonical snapshot
+                                if (canonicalNow) {
+                                    session.send(0x0D, EntityHandler.buildDestroyEntityPayload(Number(entity?.id ?? 0)));
+                                    session.knownEntityIds.delete(Number(entity?.id ?? 0));
+                                    const canonicalId = Number(canonicalNow?.id ?? 0);
+                                    if (canonicalId > 0 && !session.knownEntityIds.has(canonicalId)) {
+                                        session.entities.set(canonicalId, canonicalNow);
+                                        EntityHandler.sendEntity(session, canonicalNow);
+                                        session.knownEntityIds.add(canonicalId);
+                                    }
+                                } else {
+                                    // still not found — fall back to destroying the clone to keep behavior
+                                    session.send(0x0D, EntityHandler.buildDestroyEntityPayload(Number(entity?.id ?? 0)));
+                                }
+                            } finally {
+                                EntityHandler.pendingFollowerSpawnRetry.delete(retryKey);
+                            }
+                        }, delayMs);
+                        EntityHandler.pendingFollowerSpawnRetry.set(retryKey, timer as any);
+                    }
+                } catch (e) {
+                    // On any error, fall back to the original aggressive destroy behavior
+                    client.send(0x0D, EntityHandler.buildDestroyEntityPayload(entity.id));
+                }
                 return true;
             }
             return false;

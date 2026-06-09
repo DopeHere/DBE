@@ -53,7 +53,7 @@ NpcDialogueLoader.load(dataDir);
 DialogueTranslationLoader.load(dataDir);
 NpcLoader.load(dataDir);
 DebugLogger.logStartup();
-discordSocialBridge.initialize();
+//discordSocialBridge.initialize();
 
 // Initialize Router
 const router = new PacketRouter();
