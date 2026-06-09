@@ -219,7 +219,7 @@ if (Config.ENABLE_POLICY_SERVER) {
 const staticServer = new StaticServer(Config.STATIC_PORT, '../client/content/localhost', Config.BIND_HOST);
 staticServer.start();
 
-
+//nigger
 const gameServer = new GameServer(Config.PORTS[0], router, Config.BIND_HOST);
 AILogic.start();
 gameServer.start();
