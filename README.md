@@ -1,4 +1,4 @@
-# 𝐃𝐮𝐧𝐠𝐞𝐨𝐧 𝐁𝐥𝐢𝐭𝐳: 𝐑
+# 𝐃𝐮𝐧𝐠𝐞𝐨𝐧 𝐁𝐥𝐢𝐭𝐳: TEST
 > Private version of Dungeon Blitz: R, for early access and going to be used for the multiplayer version.
 
 ## Installation
