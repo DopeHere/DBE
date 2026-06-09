@@ -113,7 +113,7 @@ export class Entity {
             roomId: Number(props.roomId ?? props.room_id ?? -1),
         } as any;
 
-        // Player specific fields
+        // Player specific fields - ensure all are defined
         ent.class = char.class || "";
         ent.gender = normalizeGender(char.gender || "");
         ent.headSet = char.headSet || "";
@@ -125,14 +125,14 @@ export class Entity {
         ent.shirtColor = char.shirtColor || 0;
         ent.pantColor = char.pantColor || 0;
         
-        ent.equippedGears = char.equippedGears || [];
-        ent.abilities = char.learnedAbilities || [];
+        ent.equippedGears = (char.equippedGears && Array.isArray(char.equippedGears)) ? char.equippedGears : [];
+        ent.abilities = (char.learnedAbilities && Array.isArray(char.learnedAbilities)) ? char.learnedAbilities : [];
         ent.level = char.level || 1;
         ent.masterClass = char.MasterClass || 0;
-        ent.talents = TalentConfig.buildTalentSlots(char as Record<string, unknown>);
+        ent.talents = TalentConfig.buildTalentSlots(char as Record<string, unknown>) || [];
         ent.equippedMount = char.equippedMount || 0;
         ent.activeConsumableId = Number((char as any).activeConsumableID ?? (char as any).activeConsumableId ?? 0);
-        ent.activePet = char.activePet || {};
+        ent.activePet = (char.activePet && typeof char.activePet === 'object') ? char.activePet : {};
         
         return ent;
     }
@@ -194,90 +194,91 @@ export class Entity {
 
     // Mirrors Send_Entity_Data (0x0F payload usually)
     static serialize(entity: EntityProps): Buffer {
-        const bb = new BitBuffer();
-        const MAX_GEAR_SLOTS = 6;
-        const TALENT_SLOT_COUNT = 27;
-        const PLAYER_FIELD_BITS = {
-            petId: 7,
-            petSpecialId: 6,
-            mountId: 7,
-            consumableId: 5,
-            abilityId: 7,
-            abilityRank: 6,
-            masterClass: 4,
-            talentNodeId: 6
-        } as const;
+        try {
+            const bb = new BitBuffer();
+            const MAX_GEAR_SLOTS = 6;
+            const TALENT_SLOT_COUNT = 27;
+            const PLAYER_FIELD_BITS = {
+                petId: 7,
+                petSpecialId: 6,
+                mountId: 7,
+                consumableId: 5,
+                abilityId: 7,
+                abilityRank: 6,
+                masterClass: 4,
+                talentNodeId: 6
+            } as const;
 
-        const getTalentPointBits = (slotIndex: number): number => {
-            return TalentConfig.getSlotBitWidth(slotIndex);
-        };
-        
-        bb.writeMethod4(entity.id);
-        bb.writeMethod13(entity.name);
+            const getTalentPointBits = (slotIndex: number): number => {
+                return TalentConfig.getSlotBitWidth(slotIndex);
+            };
+            
+            bb.writeMethod4(entity.id);
+            bb.writeMethod13(entity.name);
 
-        if (entity.isPlayer) {
-            bb.writeMethod6(1, 1);
-            bb.writeMethod13(entity.class || "");
-            bb.writeMethod13(normalizeGender(entity.gender || ""));
-            bb.writeMethod13(entity.headSet || "");
-            bb.writeMethod13(entity.hairSet || "");
-            bb.writeMethod13(entity.mouthSet || "");
-            bb.writeMethod13(entity.faceSet || "");
-            
-            bb.writeMethod6(entity.hairColor || 0, 24);
-            bb.writeMethod6(entity.skinColor || 0, 24);
-            bb.writeMethod6(entity.shirtColor || 0, 24);
-            bb.writeMethod6(entity.pantColor || 0, 24);
-            
-            const equipped = entity.equippedGears || [];
-            for (let i = 0; i < MAX_GEAR_SLOTS; i++) {
-                if (i < equipped.length && equipped[i]) {
-                    const gear = equipped[i];
-                    bb.writeMethod6(1, 1);
-                    bb.writeMethod6(gear.gearID || 0, 11);
-                    bb.writeMethod6(gear.tier || 0, 2);
-                    
-                    const runes = gear.runes || [0, 0, 0];
-                    bb.writeMethod6(runes[0], 16);
-                    bb.writeMethod6(runes[1], 16);
-                    bb.writeMethod6(runes[2], 16);
-                    
-                    const colors = gear.colors || [0, 0];
-                    bb.writeMethod6(colors[0], 8);
-                    bb.writeMethod6(colors[1], 8);
-                } else {
-                    bb.writeMethod6(0, 1);
+            if (entity.isPlayer) {
+                bb.writeMethod6(1, 1);
+                bb.writeMethod13(entity.class || "");
+                bb.writeMethod13(normalizeGender(entity.gender || ""));
+                bb.writeMethod13(entity.headSet || "");
+                bb.writeMethod13(entity.hairSet || "");
+                bb.writeMethod13(entity.mouthSet || "");
+                bb.writeMethod13(entity.faceSet || "");
+                
+                bb.writeMethod6(entity.hairColor || 0, 24);
+                bb.writeMethod6(entity.skinColor || 0, 24);
+                bb.writeMethod6(entity.shirtColor || 0, 24);
+                bb.writeMethod6(entity.pantColor || 0, 24);
+                
+                const equipped = entity.equippedGears || [];
+                for (let i = 0; i < MAX_GEAR_SLOTS; i++) {
+                    if (i < equipped.length && equipped[i]) {
+                        const gear = equipped[i];
+                        bb.writeMethod6(1, 1);
+                        bb.writeMethod6(gear.gearID || 0, 11);
+                        bb.writeMethod6(gear.tier || 0, 2);
+                        
+                        const runes = gear.runes || [0, 0, 0];
+                        bb.writeMethod6(runes[0], 16);
+                        bb.writeMethod6(runes[1], 16);
+                        bb.writeMethod6(runes[2], 16);
+                        
+                        const colors = gear.colors || [0, 0];
+                        bb.writeMethod6(colors[0], 8);
+                        bb.writeMethod6(colors[1], 8);
+                    } else {
+                        bb.writeMethod6(0, 1);
+                    }
                 }
+            } else {
+                bb.writeMethod6(0, 1);
             }
-        } else {
-            bb.writeMethod6(0, 1);
-        }
-        
-        bb.writeMethod45(Math.floor(entity.x));
-        bb.writeMethod45(Math.floor(entity.y));
-        bb.writeMethod45(Math.floor(entity.v || 0));
-        bb.writeMethod6(entity.team || 0, Entity.TEAM_BITS);
-        
-        if (entity.isPlayer) {
-            bb.writeMethod6(1, 1);
-            bb.writeMethod6(entity.idleReset ? 1 : 0, 1);
-            bb.writeMethod6(entity.spawnFx ? 1 : 0, 1);
             
-            const activePet = entity.activePet || {};
-            bb.writeMethod6(
-                Number(activePet.petID ?? activePet.typeID ?? 0),
-                PLAYER_FIELD_BITS.petId
-            );
-            bb.writeMethod6(Number(activePet.special_id ?? 0), PLAYER_FIELD_BITS.petSpecialId);
-            bb.writeMethod6(Number(entity.equippedMount || 0), PLAYER_FIELD_BITS.mountId);
-            bb.writeMethod6(Number(entity.activeConsumableId || 0), PLAYER_FIELD_BITS.consumableId);
-             
-             const abilities = entity.abilities || [];
-             const hasAbilities = abilities.length > 0;
-             bb.writeMethod6(hasAbilities ? 1 : 0, 1);
-             
-             if (hasAbilities) {
-                 for (let i = 0; i < 3; i++) {
+            bb.writeMethod45(Math.floor(entity.x));
+            bb.writeMethod45(Math.floor(entity.y));
+            bb.writeMethod45(Math.floor(entity.v || 0));
+            bb.writeMethod6(entity.team || 0, Entity.TEAM_BITS);
+            
+            if (entity.isPlayer) {
+                bb.writeMethod6(1, 1);
+                bb.writeMethod6(entity.idleReset ? 1 : 0, 1);
+                bb.writeMethod6(entity.spawnFx ? 1 : 0, 1);
+                
+                const activePet = entity.activePet || {};
+                bb.writeMethod6(
+                    Number(activePet.petID ?? activePet.typeID ?? 0),
+                    PLAYER_FIELD_BITS.petId
+                );
+                bb.writeMethod6(Number(activePet.special_id ?? 0), PLAYER_FIELD_BITS.petSpecialId);
+                bb.writeMethod6(Number(entity.equippedMount || 0), PLAYER_FIELD_BITS.mountId);
+                bb.writeMethod6(Number(entity.activeConsumableId || 0), PLAYER_FIELD_BITS.consumableId);
+                 
+                 const abilities = entity.abilities || [];
+                 const hasAbilities = abilities.length > 0;
+                 bb.writeMethod6(hasAbilities ? 1 : 0, 1);
+                 
+                 if (hasAbilities) {
+                     for (let i = 0; i < 3; i++) {
                      const a = (i < abilities.length) ? abilities[i] : { abilityID: 0, rank: 0 };
                      bb.writeMethod6(Number(a.abilityID || 0), PLAYER_FIELD_BITS.abilityId);
                      bb.writeMethod6(Number(a.rank || 0), PLAYER_FIELD_BITS.abilityRank);
@@ -377,6 +378,14 @@ export class Entity {
             }
         }
 
-        return bb.toBuffer();
+            return bb.toBuffer();
+        } catch (err) {
+            console.error(`[Entity] Serialization error for entity id=${entity.id} name=${entity.name} isPlayer=${entity.isPlayer}:`, err);
+            // Return an empty buffer instead of crashing
+            const emptyBb = new BitBuffer();
+            emptyBb.writeMethod4(entity.id || 0);
+            emptyBb.writeMethod13(entity.name || "");
+            return emptyBb.toBuffer();
+        }
     }
 }

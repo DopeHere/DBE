@@ -32,7 +32,7 @@ import { PetHandler } from './PetHandler';
 import { JsonAdapter } from '../database/JsonAdapter';
 import { normalizeCharacterKey, PendingTeleport } from '../core/SocialState';
 import { TransferTokenAllocator } from '../core/TransferTokenAllocator';
-import { areClientsInSameParty, getPartyIdForClient, isClientPartyLeader, sharesRoomIds } from '../core/PartySync';
+import { areClientsInSameParty, getPartyIdForClient, sharesRoomIds } from '../core/PartySync';
 import { syncPotionReservationForLevelTransition } from '../utils/ConsumableState';
 import {
     getSharedDungeonInitialProgress,
@@ -3749,47 +3749,16 @@ export class LevelHandler {
 
         console.log(`[Level] Open Door ${doorId} in ${currentLevel} -> ${targetLevel}`);
 
+        // Send 0x2E Door Target
         if (targetLevel) {
-            // 1. Pregătim liderul care a apăsat pe ușă
             client.lastDoorId = doorId;
             client.lastDoorTargetLevel = targetLevel;
             client.armPendingTransferGrace();
             PetHandler.armMountTravelProtection(client, 5000, false);
-
             const bb = new BitBuffer();
             bb.writeMethod4(doorId);
             bb.writeMethod13(targetLevel);
             client.sendBitBuffer(0x2E, bb);
-
-            // 2. PARTY PULL NATURAL
-            const partyId = getPartyIdForClient(client);
-            if (partyId > 0 && isClientPartyLeader(client)) {
-                for (const other of GlobalState.sessionsByToken.values()) {
-                    if (other === client) continue;
-
-                    if (areClientsInSameParty(client, other) && areClientsInSameLevelScope(client, other)) {
-                        console.log(`[Level] Party Pull: Leader ${client.character?.name} sending pull command to ${other.character?.name}`);
-
-                        // Salvăm liderul ca ancoră ca să știe serverul să-i bage în aceeași instanță
-                        GlobalState.pendingTeleports.set(other.token, {
-                            targetLevel: targetLevel,
-                            syncAnchorToken: client.token,
-                            syncAnchorCharacterName: client.character?.name,
-                            x: 0,
-                            y: 0,
-                            hasCoord: false
-                        });
-
-                        // Îi trimitem comanda de deschidere a ușii (0x2E).
-                        // Flash-ul va prelua singur sarcina: va afișa Loading Screen-ul,
-                        // va face reconnect pe un socket nou și va cere Transferul corect.
-                        const bbOther = new BitBuffer();
-                        bbOther.writeMethod4(doorId);
-                        bbOther.writeMethod13(targetLevel);
-                        other.sendBitBuffer(0x2E, bbOther);
-                    }
-                }
-            }
         }
     }
 
@@ -3999,11 +3968,11 @@ export class LevelHandler {
         // Safety: ensure client is authenticated or token matches
         const transferState = LevelHandler.recoverTransferSessionState(client, packetToken);
         if (!transferState) {
-            console.error(`[Level] No character on session during transfer request. Token=${packetToken} was not recoverable.`);
-            console.log(`[Level] Available tokenChar tokens: ${Array.from(GlobalState.tokenChar.keys()).join(", ")}`);
-            console.log(`[Level] Available used tokens: ${Array.from(GlobalState.usedTransferTokens.keys()).join(", ")}`);
-            console.log(`[Level] Available session tokens: ${Array.from(GlobalState.sessionsByToken.keys()).join(", ")}`);
-            return;
+             console.error(`[Level] No character on session during transfer request. Token=${packetToken} was not recoverable.`);
+             console.log(`[Level] Available tokenChar tokens: ${Array.from(GlobalState.tokenChar.keys()).join(", ")}`);
+             console.log(`[Level] Available used tokens: ${Array.from(GlobalState.usedTransferTokens.keys()).join(", ")}`);
+             console.log(`[Level] Available session tokens: ${Array.from(GlobalState.sessionsByToken.keys()).join(", ")}`);
+             return;
         }
 
         const transferToken = transferState.resolvedToken;
@@ -4149,7 +4118,7 @@ export class LevelHandler {
 
         // 5. Generate New Token
         const newToken = LevelHandler.allocateTransferToken(targetLevel);
-
+        
         // 6. Check House Visit Override
         const hostChar = LevelHandler.resolveVisitedCraftTownHostCharacter(
             client,
@@ -4184,7 +4153,7 @@ export class LevelHandler {
         );
         LevelHandler.rememberTransferTokenAlias(packetToken, newToken);
         LevelHandler.rememberTransferTokenAlias(transferToken, newToken);
-
+        
         // 8. Send Enter World (0x21)
         const levelSpec = LevelConfig.get(targetLevel);
         const isHard = targetLevel.endsWith("Hard");
@@ -4196,14 +4165,10 @@ export class LevelHandler {
             ? LevelHandler.resolveVisitedCraftTownOwnerToken(newToken, hostChar)
             : undefined;
         const momentParams = DungeonEntryDisplay.buildMomentParams(targetLevel, isHard ? "Hard" : "");
-
-        // FIX: Pachetul se asteapta la parametrii (oldToken, newToken, ...)
-        // In versiunea anterioara ai inversat parametrii in WorldEnter.ts sau in ordinea trimisa,
-        // ceea ce cauza "Invalid token <instanceId>". Parametrii trimisi din WorldEnter.ts ar trebui respectati.
-        // Aici trimitem noul token catre client:
+        
         const pkt = WorldEnter.buildEnterWorldPacket(
-            newToken,            // AICI: tokenul tau nou aprobat
-            0,                   // flag dummy
+            newToken,
+            0,
             oldLevelSpec.swf,
             hasOldCoord,
             Math.round(oldX),

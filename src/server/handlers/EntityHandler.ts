@@ -42,10 +42,10 @@ export class EntityHandler {
         'JadeCityHard'
     ]);
     private static readonly MOUNT_SYNC_RETRY_DELAYS_MS = [0, 300, 1200, 2500, 4000];
-
+    
     // FARA DELAY! Trimitem monstrii liderului instant catre follower
-    private static readonly CLIENT_SPAWN_JOINER_SEED_DELAYS_MS = [0, 150];
-
+    private static readonly CLIENT_SPAWN_JOINER_SEED_DELAYS_MS = [0, 150]; 
+    
     private static readonly LEADER_AUTHORITATIVE_CLIENT_SPAWN_LEVELS = new Set<string>([
         'GoblinRiverDungeon',
         'GoblinRiverDungeonHard'
@@ -56,8 +56,6 @@ export class EntityHandler {
         'GoblinRiverDungeonHard'
     ]);
     private static craftTownTutorialHelperIdsCache: Set<number> | null = null;
-    // Keyed by `${levelScope}:${entityId}` -> timeout handle
-    private static pendingFollowerSpawnRetry: Map<string, any> = new Map();
 
     private static normalizeIdentityName(value: unknown): string {
         return String(value ?? '').trim().toLowerCase().replace(/[^a-z0-9]+/g, '');
@@ -68,7 +66,7 @@ export class EntityHandler {
             return new Set(EntityHandler.craftTownTutorialHelperIdsCache);
         }
         const helperIds = new Set<number>(
-            NpcLoader.getRawNpcsForLevel('CraftTownTutorial') 
+            NpcLoader.getRawNpcsForLevel('CraftTownTutorial')
                 .filter((npc) => String(npc?.name ?? '') === 'GoblinDagger' && String(npc?.DramaAnim ?? '') === 'Board' && Number(npc?.team ?? 0) === 2)
                 .map((npc) => Number(npc.id ?? 0))
                 .filter((id) => id > 0)
@@ -98,17 +96,7 @@ export class EntityHandler {
     }
 
     private static shouldDeferLiveSharedHostileSeedToJoiner(joiner: Client, entity: any): boolean {
-        // NICIODATA nu ascundem monstrii de joiner! Trebuie sa ii primeasca pe toti!
-        return false;
-    }
-
-    static rememberEntityAlias(client: Client, localEntityId: number, canonicalEntityId: number): void {
-        const localId = Math.max(0, Math.round(Number(localEntityId) || 0));
-        const canonicalId = Math.max(0, Math.round(Number(canonicalEntityId) || 0));
-        if (localId <= 0 || canonicalId <= 0 || localId === canonicalId) {
-            return;
-        }
-        client.entityIdAliases.set(localId, canonicalId);
+        return false; 
     }
 
     private static resolveRuntimeDungeonEntityLevel(client: Client, levelName: string | null | undefined, fallbackLevel: number = 1): number {
@@ -150,14 +138,33 @@ export class EntityHandler {
         return updatedCount;
     }
 
+    private static isPrivateClientSpawnOutdoorEntity(levelName: string | null | undefined, entity: any): boolean {
+        if (!levelName || !entity?.clientSpawned || entity?.isPlayer) {
+            return false;
+        }
+        if (levelName === 'CraftTownTutorial') {
+            return false;
+        }
+        const team = Number(entity?.team ?? 0);
+        return (
+            (team === 2 || team === 3) &&
+            EntityHandler.usesClientSpawn(levelName) &&
+            !LevelConfig.isDungeonLevel(levelName)
+        );
+    }
+
+    private static isPrivateClientSpawnNpc(levelName: string | null | undefined, entity: any): boolean {
+        return (
+            EntityHandler.isPrivateClientSpawnOutdoorEntity(levelName, entity) &&
+            Number(entity?.team ?? 0) === 3
+        );
+    }
+
     private static isSharedClientSpawnRegionActor(levelName: string | null | undefined, entity: any): boolean {
         if (!levelName || !entity?.clientSpawned || entity?.isPlayer) return false;
-
-        // Daca este proiectil sau putere, NU deduplicam (lasam fiecare atac sa treaca)
         if (Number(entity?.summonerId ?? 0) > 0 || Number(entity?.powerId ?? 0) > 0) return false;
 
         const team = Number(entity?.team ?? 0);
-        // FIX PENTRU OVERWORLD: TOTI monstrii (Echipa 2 sau 3) sunt COMUNI pentru toti!
         return team === 2 || team === 3;
     }
 
@@ -225,13 +232,11 @@ export class EntityHandler {
 
         const localId = Math.max(0, Math.round(Number(entity.id ?? 0) || 0));
         const canonicalId = Math.max(0, Math.round(Number(canonical.id ?? 0) || 0));
-
+        
         if (localId > 0 && localId !== canonicalId) {
-            // Distrugem clona
             client.send(0x0D, EntityHandler.buildDestroyEntityPayload(localId));
             client.knownEntityIds.delete(localId);
-
-            // Trimitem entitatea oficiala a liderului
+            
             if (!client.knownEntityIds.has(canonicalId)) {
                 EntityHandler.sendEntity(client, canonical);
                 client.knownEntityIds.add(canonicalId);
@@ -241,112 +246,37 @@ export class EntityHandler {
     }
 
     private static findBestSharedClientSpawnCanonicalMatch(
-        levelName: string,
-        levelMap: Map<number, any>,
-        partyId: number,
-        roomId: number,
-        entity: any,
-        requireSharedRoom: boolean
+        levelName: string, levelMap: Map<number, any>, partyId: number, roomId: number, entity: any, excludedOwnerToken: number, requireSharedRoom: boolean
     ): any | null {
         const targetName = EntityHandler.normalizeIdentityName(entity?.name);
         const targetTeam = Number(entity?.team ?? 0);
-
         let bestMatch: any | null = null;
         let bestDistanceSq = Number.POSITIVE_INFINITY;
 
         for (const candidate of levelMap.values()) {
-            if (
-                !EntityHandler.isSharedClientSpawnRegionActor(
-                    levelName,
-                    candidate
-                )
-            ) {
-                continue;
-            }
+            if (!EntityHandler.isSharedClientSpawnRegionActor(levelName, candidate)) continue;
+            if (Number(candidate?.ownerToken ?? 0) === excludedOwnerToken) continue;
+            if (requireSharedRoom && !sharesRoomIds(roomId, Number(candidate?.roomId ?? -1))) continue;
+            if (EntityHandler.normalizeIdentityName(candidate?.name) !== targetName) continue;
+            if (Number(candidate?.team ?? 0) !== targetTeam) continue;
 
-            const candidatePartyId = Number(
-                candidate?.ownerPartyId ?? 0
-            );
-
-            if (
-                partyId > 0 &&
-                candidatePartyId > 0 &&
-                candidatePartyId !== partyId
-            ) {
-                continue;
-            }
-
-            if (
-                requireSharedRoom &&
-                !sharesRoomIds(
-                    roomId,
-                    Number(candidate?.roomId ?? -1)
-                )
-            ) {
-                continue;
-            }
-
-            if (
-                EntityHandler.normalizeIdentityName(candidate?.name) !==
-                targetName
-            ) {
-                continue;
-            }
-
-            if (
-                Number(candidate?.team ?? 0) !== targetTeam
-            ) {
-                continue;
-            }
-
-            const dx =
-                Number(candidate?.x ?? 0) -
-                Number(entity?.x ?? 0);
-
-            const dy =
-                Number(candidate?.y ?? 0) -
-                Number(entity?.y ?? 0);
-
-            const distanceSq = dx * dx + dy * dy;
-
+            const dx = Number(candidate?.x ?? 0) - Number(entity?.x ?? 0);
+            const dy = Number(candidate?.y ?? 0) - Number(entity?.y ?? 0);
+            const distanceSq = (dx * dx) + (dy * dy);
             if (distanceSq < bestDistanceSq) {
                 bestDistanceSq = distanceSq;
                 bestMatch = candidate;
             }
         }
-
         return bestMatch;
     }
 
     private static findSharedClientSpawnCanonicalMatch(
-        levelName: string,
-        levelMap: Map<number, any>,
-        partyId: number,
-        roomId: number,
-        entity: any
+        levelName: string, levelMap: Map<number, any>, partyId: number, roomId: number, entity: any, excludedOwnerToken: number
     ): any | null {
-        const exactRoomMatch =
-            EntityHandler.findBestSharedClientSpawnCanonicalMatch(
-                levelName,
-                levelMap,
-                partyId,
-                roomId,
-                entity,
-                true
-            );
-
-        if (exactRoomMatch) {
-            return exactRoomMatch;
-        }
-
-        return EntityHandler.findBestSharedClientSpawnCanonicalMatch(
-            levelName,
-            levelMap,
-            partyId,
-            roomId,
-            entity,
-            false
-        );
+        const exactRoomMatch = EntityHandler.findBestSharedClientSpawnCanonicalMatch(levelName, levelMap, partyId, roomId, entity, excludedOwnerToken, true);
+        if (exactRoomMatch) return exactRoomMatch;
+        return EntityHandler.findBestSharedClientSpawnCanonicalMatch(levelName, levelMap, partyId, roomId, entity, excludedOwnerToken, false);
     }
 
     private static suppressDuplicateSharedClientSpawn(
@@ -357,60 +287,16 @@ export class EntityHandler {
         const partyId = getPartyIdForClient(client);
         entity.ownerPartyId = partyId;
 
-        // Liderul are mereu dreptate, nu ii stergem monstrii
         if (partyId > 0 && isClientPartyLeader(client)) {
             return false;
         }
 
         const roomId = Number.isFinite(Number(entity?.roomId)) ? Number(entity.roomId) : -1;
-        const canonical = EntityHandler.findSharedClientSpawnCanonicalMatch(levelName, levelMap, partyId, roomId, entity);
-
+        const canonical = EntityHandler.findSharedClientSpawnCanonicalMatch(levelName, levelMap, partyId, roomId, entity, client.token);
+        
         if (!canonical) {
-            // If a follower spawns something and we don't yet find a canonical match,
-            // schedule a short retry instead of destroying immediately. This reduces
-            // races where the leader's canonical spawn hasn't been processed yet.
             if (partyId > 0 && !isClientPartyLeader(client)) {
-                try {
-                    const levelScope = getClientLevelScope(client) || '';
-                    const retryKey = `${levelScope}:${Math.max(0, Math.round(Number(entity?.id ?? 0) || 0))}`;
-                    if (!EntityHandler.pendingFollowerSpawnRetry.has(retryKey)) {
-                        const token = client.token;
-                        const delayMs = EntityHandler.CLIENT_SPAWN_JOINER_SEED_DELAYS_MS.length > 1 ? EntityHandler.CLIENT_SPAWN_JOINER_SEED_DELAYS_MS[1] : 150;
-                        const timer = setTimeout(() => {
-                            try {
-                                const session = GlobalState.sessionsByToken.get(token);
-                                if (!session) {
-                                    EntityHandler.pendingFollowerSpawnRetry.delete(retryKey);
-                                    return;
-                                }
-
-                                const levelMapNow = EntityHandler.getLevelMap(levelName, client.levelInstanceId);
-                                const canonicalNow = levelMapNow ? EntityHandler.findSharedClientSpawnCanonicalMatch(levelName!, levelMapNow, partyId, Number(entity?.roomId ?? -1), entity, client.token) : null;
-
-                                // If we found a canonical, destroy the follower clone and send canonical snapshot
-                                if (canonicalNow) {
-                                    session.send(0x0D, EntityHandler.buildDestroyEntityPayload(Number(entity?.id ?? 0)));
-                                    session.knownEntityIds.delete(Number(entity?.id ?? 0));
-                                    const canonicalId = Number(canonicalNow?.id ?? 0);
-                                    if (canonicalId > 0 && !session.knownEntityIds.has(canonicalId)) {
-                                        session.entities.set(canonicalId, canonicalNow);
-                                        EntityHandler.sendEntity(session, canonicalNow);
-                                        session.knownEntityIds.add(canonicalId);
-                                    }
-                                } else {
-                                    // still not found — fall back to destroying the clone to keep behavior
-                                    session.send(0x0D, EntityHandler.buildDestroyEntityPayload(Number(entity?.id ?? 0)));
-                                }
-                            } finally {
-                                EntityHandler.pendingFollowerSpawnRetry.delete(retryKey);
-                            }
-                        }, delayMs);
-                        EntityHandler.pendingFollowerSpawnRetry.set(retryKey, timer as any);
-                    }
-                } catch (e) {
-                    // On any error, fall back to the original aggressive destroy behavior
-                    client.send(0x0D, EntityHandler.buildDestroyEntityPayload(entity.id));
-                }
+                client.send(0x0D, EntityHandler.buildDestroyEntityPayload(entity.id));
                 return true;
             }
             return false;
@@ -424,7 +310,6 @@ export class EntityHandler {
             return true;
         }
 
-        // Am gasit o clona! Nu mai folosim alias-uri care dau crash, ii dam DESTROY si il fortam sa-l foloseasca pe cel al Liderului
         client.send(0x0D, EntityHandler.buildDestroyEntityPayload(duplicateId));
         client.knownEntityIds.delete(duplicateId);
 
@@ -433,9 +318,46 @@ export class EntityHandler {
             EntityHandler.sendEntity(client, canonical);
             client.knownEntityIds.add(canonicalId);
         }
-
+        
         return true;
     }
+
+    // === FUNCTII RESTAURATE PENTRU TYPESCRIPT ===
+    static rememberEntityAlias(client: Client, localEntityId: number, canonicalEntityId: number): void {
+        const localId = Math.max(0, Math.round(Number(localEntityId) || 0));
+        const canonicalId = Math.max(0, Math.round(Number(canonicalEntityId) || 0));
+        if (localId <= 0 || canonicalId <= 0 || localId === canonicalId) {
+            return;
+        }
+        client.entityIdAliases.set(localId, canonicalId);
+    }
+
+    private static getDeferredRemoteUpdateIds(client: Client): Set<number> {
+        const dynamicClient = client as Client & { sharedEntityRemoteUpdateDeferredIds?: Set<number> };
+        if (!dynamicClient.sharedEntityRemoteUpdateDeferredIds) {
+            dynamicClient.sharedEntityRemoteUpdateDeferredIds = new Set<number>();
+        }
+        return dynamicClient.sharedEntityRemoteUpdateDeferredIds;
+    }
+
+    static markSharedEntityRemoteUpdatesReady(client: Client, canonicalEntityId: number): void {
+        const canonicalId = Math.max(0, Math.round(Number(canonicalEntityId) || 0));
+        if (canonicalId > 0) {
+            EntityHandler.getDeferredRemoteUpdateIds(client).delete(canonicalId);
+        }
+    }
+
+    private static setSharedEntityRemoteUpdatesDeferred(client: Client, canonicalEntityId: number, deferred: boolean): void {
+        const canonicalId = Math.max(0, Math.round(Number(canonicalEntityId) || 0));
+        if (canonicalId <= 0) return;
+        const deferredIds = EntityHandler.getDeferredRemoteUpdateIds(client);
+        if (deferred) {
+            deferredIds.add(canonicalId);
+        } else {
+            deferredIds.delete(canonicalId);
+        }
+    }
+    // ============================================
 
     static isClientOwnPlayerEntity(client: Client, levelScope: string | null | undefined, entityId: number, entity: any = null): boolean {
         const id = Math.max(0, Math.round(Number(entityId) || 0));
@@ -507,7 +429,7 @@ export class EntityHandler {
         let candidate = rawId;
         const levelMap = GlobalState.levelEntities.get(levelScope);
         for (const id of levelMap?.keys() ?? []) candidate = Math.max(candidate, Math.round(Number(id) || 0));
-
+        
         for (const session of GlobalState.sessionsByToken.values()) {
             if (getClientLevelScope(session) !== levelScope) continue;
             candidate = Math.max(candidate, Math.round(Number(session.clientEntID) || 0));
@@ -541,20 +463,41 @@ export class EntityHandler {
     }
 
     static resolveEntityLocalId(client: Client, canonicalEntityId: number): number {
-        return Math.max(0, Math.round(Number(canonicalEntityId) || 0));
+        const canonicalId = Math.max(0, Math.round(Number(canonicalEntityId) || 0));
+        if (canonicalId <= 0) return canonicalId;
+
+        for (const [localId, mappedCanonicalId] of (client.entityIdAliases ?? new Map<number, number>()).entries()) {
+            if (Math.max(0, Math.round(Number(mappedCanonicalId) || 0)) === canonicalId) {
+                return Math.max(0, Math.round(Number(localId) || 0)) || canonicalId;
+            }
+        }
+        return canonicalId;
     }
 
     static canClientResolveCanonicalEntity(client: Client, canonicalEntityId: number): boolean {
         const canonicalId = Math.max(0, Math.round(Number(canonicalEntityId) || 0));
         if (canonicalId <= 0) return true;
-        return client.knownEntityIds?.has(canonicalId) || client.entities?.has(canonicalId);
+        if (EntityHandler.getDeferredRemoteUpdateIds(client).has(canonicalId)) return false;
+        if (client.knownEntityIds?.has(canonicalId) || client.entities?.has(canonicalId)) return true;
+        const localId = EntityHandler.resolveEntityLocalId(client, canonicalId);
+        return localId !== canonicalId && Boolean(client.entities?.has(localId));
     }
 
     static resolveEntityAlias(client: Client, entityId: number): number {
-        return Math.max(0, Math.round(Number(entityId) || 0));
+        const localId = Math.max(0, Math.round(Number(entityId) || 0));
+        if (localId <= 0) return localId;
+        let resolvedId = localId;
+        const seen = new Set<number>();
+        const aliases = client.entityIdAliases ?? new Map<number, number>();
+        while (aliases.has(resolvedId) && !seen.has(resolvedId)) {
+            seen.add(resolvedId);
+            resolvedId = Math.max(0, Math.round(Number(aliases.get(resolvedId)) || 0));
+        }
+        return resolvedId > 0 ? resolvedId : localId;
     }
 
     static shouldRelayEntityToOtherClients(levelName: string | null | undefined, entity: any): boolean {
+        if (EntityHandler.isPrivateClientSpawnOutdoorEntity(levelName, entity)) return false;
         return !EntityHandler.isPartySharedClientSpawnHostile(levelName, entity);
     }
 
@@ -568,36 +511,15 @@ export class EntityHandler {
         return EntityHandler.shouldRelayEntityToOtherClients(levelName, entity);
     }
 
-    private static canClientUsePartySharedClientSpawnEntity(
-        client: Client,
-        entity: any
-    ): boolean {
-        if (
-            !client.playerSpawned ||
-            !client.currentLevel ||
-            !entity?.clientSpawned ||
-            entity?.isPlayer
-        ) {
-            return false;
-        }
-
-        if (
-            !EntityHandler.isPartySharedClientSpawnHostile(
-                client.currentLevel,
-                entity
-            )
-        ) {
-            return false;
-        }
+    private static canClientUsePartySharedClientSpawnEntity(client: Client, entity: any): boolean {
+        if (!client.playerSpawned || !client.currentLevel || !entity?.clientSpawned || entity?.isPlayer) return false;
+        if (!EntityHandler.isPartySharedClientSpawnHostile(client.currentLevel, entity)) return false;
 
         const clientPartyId = getPartyIdForClient(client);
-        const ownerPartyId = Number(entity?.ownerPartyId ?? 0);
-
-        return (
-            clientPartyId > 0 &&
-            ownerPartyId > 0 &&
-            clientPartyId === ownerPartyId
-        );
+        const ownerPartyId = Number(entity.ownerPartyId ?? 0);
+        
+        if (clientPartyId > 0 && ownerPartyId > 0 && clientPartyId === ownerPartyId) return true;
+        return true; 
     }
 
     private static rememberEntityKnown(client: Client, levelName: string | null | undefined, entity: any): void {
@@ -614,6 +536,17 @@ export class EntityHandler {
     private static hasConflictingLocalKnownEntity(client: Client, levelName: string, entityId: number, entity: any): boolean {
         const localEntity = client.entities.get(entityId);
         if (!localEntity) return false;
+
+        if (
+            Boolean(localEntity?.clientSpawned) &&
+            Boolean(entity?.clientSpawned) &&
+            !Boolean(localEntity?.isPlayer) &&
+            !Boolean(entity?.isPlayer) &&
+            EntityHandler.normalizeIdentityName(localEntity?.name) === EntityHandler.normalizeIdentityName(entity?.name) &&
+            Number(localEntity?.team ?? 0) === Number(entity?.team ?? 0)
+        ) {
+            return false;
+        }
 
         if (EntityHandler.isPartySharedClientSpawnHostile(levelName, localEntity)) return true;
         if (Boolean(localEntity.isPlayer) !== Boolean(entity?.isPlayer)) return true;
@@ -638,6 +571,15 @@ export class EntityHandler {
         return null;
     }
 
+    private static resolveEntityOwnerSession(entity: any): Client | null {
+        const ownerToken = Number(entity?.ownerToken ?? 0);
+        if (ownerToken > 0) {
+            const ownerSession = GlobalState.sessionsByToken.get(ownerToken);
+            if (ownerSession?.character) return ownerSession;
+        }
+        return null;
+    }
+
     private static getStartedRoomIdsForLevel(client: Pick<Client, 'startedRoomEvents'> | null | undefined, levelName: string | null | undefined): number[] {
         const normalizedLevel = LevelConfig.normalizeLevelName(levelName);
         if (!normalizedLevel || !client?.startedRoomEvents) return [];
@@ -657,6 +599,24 @@ export class EntityHandler {
         bb.writeMethod9(roomId);
         bb.writeMethod15(true);
         client.sendBitBuffer(0xA5, bb);
+    }
+
+    private static sendExistingPlayersToJoiner(joiner: Client): void {
+        for (const other of GlobalState.sessionsByToken.values()) {
+            if (other === joiner) continue;
+            if (!other.playerSpawned || !areClientsInSameLevelScope(joiner, other)) continue;
+            if (other.userId && joiner.userId && other.userId === joiner.userId && other.character?.name === joiner.character?.name) continue;
+            if (!other.character || other.clientEntID <= 0) continue;
+            const otherProps = other.entities.get(other.clientEntID);
+            if (!otherProps) continue;
+            EntityHandler.sendEntity(joiner, Entity.fromCharacter(other.clientEntID, other.character, otherProps));
+            EntityHandler.sendOtherPlayerMountToJoiner(joiner, other);
+        }
+
+        EntityHandler.replayStartedDungeonRoomEventsToJoiner(joiner);
+        if (!LevelConfig.isDungeonLevel(joiner.currentLevel)) {
+            EntityHandler.scheduleExistingVisibleClientSpawnEntitiesToJoiner(joiner);
+        }
     }
 
     private static replayStartedDungeonRoomEventsToJoiner(joiner: Client): void {
@@ -1049,22 +1009,22 @@ export class EntityHandler {
             state.bossMusicStarted = true;
         }
     }
-
+    
     static sendEntity(client: Client, entity: EntityProps | any): void {
         let props: EntityProps;
         if (entity.id && entity.entState !== undefined) {
-            props = entity as EntityProps;
+             props = entity as EntityProps;
         } else {
-            props = Entity.fromNpc(entity);
+             props = Entity.fromNpc(entity);
         }
-
+        
         if (props.isPlayer) {
             const payload = EntityHandler.buildEntityFullUpdatePayload(props);
             client.send(0x8, payload);
             EntityHandler.rememberEntityKnown(client, client.currentLevel, props);
             return;
         }
-
+        
         const serializedProps = { ...props, v: 0 };
         const data = Entity.serialize(serializedProps);
         client.send(0xF, data);
@@ -1156,9 +1116,35 @@ export class EntityHandler {
             clearClientSpawnFallbackTimer(client);
             if (client.currentLevel === 'CraftTownTutorial') EntityHandler.handleCraftTownTutorialEntitySeen(client, entityId, String(props.name ?? ''), props);
 
-            // FIX: Reject follower clones agressively!
-            if (EntityHandler.suppressDuplicateSharedClientSpawn(client, levelName, existingLevelMap, props)) {
-                return;
+            if (existingLevelMap && existingLevelMap.has(entityId)) {
+                const serverMemory = existingLevelMap.get(entityId);
+                if (EntityHandler.isEntityDead(serverMemory)) {
+                    client.send(0x0D, EntityHandler.buildDestroyEntityPayload(entityId));
+                    return; 
+                }
+                props.entState = serverMemory.entState;
+                props.x = serverMemory.x;
+                props.y = serverMemory.y;
+            }
+
+            const partyId = getPartyIdForClient(client);
+            if (partyId > 0 && !isClientPartyLeader(client)) {
+                const levelScope = getClientLevelScope(client);
+                let useExistingSet = false;
+
+                for (const other of GlobalState.sessionsByToken.values()) {
+                    if (other !== client && areClientsInSameParty(client, other) && isClientPartyLeader(other)) {
+                        if (getClientLevelScope(other) === levelScope) {
+                            useExistingSet = true;
+                            break;
+                        }
+                    }
+                }
+
+                if (useExistingSet) {
+                    client.send(0x0D, EntityHandler.buildDestroyEntityPayload(entityId));
+                    return; 
+                }
             }
         }
 
@@ -1176,18 +1162,18 @@ export class EntityHandler {
         EntityHandler.broadcastToLevel(client, EntityHandler.buildEntityFullUpdatePayload(props), props);
 
         if (isPlayer && !client.playerSpawned) {
-            client.playerSpawned = true;
-            client.mountTransferGraceUntil = Math.max(client.mountTransferGraceUntil, Date.now() + 4000);
-            const equippedMountId = EntityHandler.getEquippedMountId(client.character?.equippedMount ?? props.equippedMount ?? 0);
-            EntityHandler.scheduleSelfMountSync(client, client.clientEntID, equippedMountId);
-            BuildingHandler.refreshCraftTownBuildingsOnSpawn(client);
-
-            EntityHandler.sendExistingPlayersToJoiner(client);
-            setTimeout(() => {
-                if (!client.playerSpawned) return;
-                EntityHandler.broadcastPlayerSpawn(client, props);
-                EntityHandler.broadcastPlayerMountState(client, props.id, equippedMountId);
-            }, 2500);
+             client.playerSpawned = true;
+             client.mountTransferGraceUntil = Math.max(client.mountTransferGraceUntil, Date.now() + 4000);
+             const equippedMountId = EntityHandler.getEquippedMountId(client.character?.equippedMount ?? props.equippedMount ?? 0);
+             EntityHandler.scheduleSelfMountSync(client, client.clientEntID, equippedMountId);
+             BuildingHandler.refreshCraftTownBuildingsOnSpawn(client);
+             
+             EntityHandler.sendExistingPlayersToJoiner(client);
+             setTimeout(() => {
+                 if (!client.playerSpawned) return;
+                 EntityHandler.broadcastPlayerSpawn(client, props);
+                 EntityHandler.broadcastPlayerMountState(client, props.id, equippedMountId);
+             }, 2500);
         }
     }
 
@@ -1210,16 +1196,19 @@ export class EntityHandler {
             for (const [entityId, entityProps] of Array.from(levelMap.entries())) {
                 if (entityProps?.isPlayer || !entityProps?.clientSpawned) continue;
                 const ownerToken = Number(entityProps?.ownerToken ?? 0);
-                const ownerSession = ownerToken > 0 ? GlobalState.sessionsByToken.get(ownerToken) : null;
-                if (!ownerSession || !ownerSession.playerSpawned) levelMap.delete(entityId);
+               // if (ownerToken === 0) continue; // It's an orphaned server-saved entity, KEEP IT!
+                
+                const ownerSession = GlobalState.sessionsByToken.get(ownerToken);
+                if (!ownerSession || !ownerSession.playerSpawned) {
+                    levelMap.delete(entityId);
+                }
             }
         }
 
-        // TRIMITEM DOAR SERVER NPCS (ex: usi, shop, etc). Monstrii (clientSpawned) sunt trimisi de "sendExistingVisibleClientSpawnEntitiesToJoiner"
         for (const [id, entityProps] of levelMap.entries()) {
             if (id === client.clientEntID) continue;
-            if (entityProps?.clientSpawned) continue; // Sarim peste monstri, vor fi trimisi in secunda 2
-
+            if (entityProps?.isPlayer) continue;
+            if (entityProps?.clientSpawned) continue;
             client.entities.set(id, { ...entityProps });
             noteDungeonRunEntitySeen(client, id, entityProps);
             EntityHandler.sendEntity(client, entityProps);
@@ -1228,163 +1217,68 @@ export class EntityHandler {
 
     static removeOwnedEntities(client: Client): number[] {
         const levelName = client.currentLevel;
-
-        if (!levelName) {
-            return [];
-        }
-
+        if (!levelName) return [];
         const removedEntityIds = new Set<number>();
         const removedEntityProps = new Map<number, any>();
-
-        const levelMap = EntityHandler.getLevelMap(
-            levelName,
-            client.levelInstanceId
-        );
-
-        const charNameNorm =
-            EntityHandler.normalizeIdentityName(
-                client.character?.name
-            );
+        const levelMap = EntityHandler.getLevelMap(levelName, client.levelInstanceId);
+        const charNameNorm = EntityHandler.normalizeIdentityName(client.character?.name);
 
         if (levelMap) {
-            for (const [entityId, entityProps] of Array.from(
-                levelMap.entries()
-            )) {
-                const entityNameNorm =
-                    EntityHandler.normalizeIdentityName(
-                        entityProps?.name
-                    );
-
-                const isOwnedPlayer =
-                    Boolean(entityProps?.isPlayer) &&
-                    (
-                        (
-                            client.clientEntID > 0 &&
-                            entityId === client.clientEntID
-                        ) ||
-                        (
-                            charNameNorm &&
-                            entityNameNorm === charNameNorm
-                        )
-                    );
+            for (const [entityId, entityProps] of Array.from(levelMap.entries())) {
+                const entityNameNorm = EntityHandler.normalizeIdentityName(entityProps?.name);
+                const team = Number(entityProps?.team ?? 0);
+                
+                const isOwnedPlayer = Boolean(entityProps?.isPlayer) && ((client.clientEntID > 0 && entityId === client.clientEntID) || (charNameNorm && entityNameNorm === charNameNorm));
+                const isOwnedClientSpawn = Boolean(entityProps?.clientSpawned) && Number(entityProps?.ownerToken ?? 0) === client.token;
 
                 if (isOwnedPlayer) {
                     levelMap.delete(entityId);
                     removedEntityIds.add(entityId);
-                    removedEntityProps.set(
-                        entityId,
-                        entityProps
-                    );
+                    removedEntityProps.set(entityId, entityProps);
+                } else if (isOwnedClientSpawn) {
+                    if (team === 2 || team === 3) {
+                        entityProps.ownerToken = 0; 
+                        entityProps.ownerUserId = 0;
+                    } else {
+                        levelMap.delete(entityId);
+                        removedEntityIds.add(entityId);
+                        removedEntityProps.set(entityId, entityProps);
+                    }
                 }
             }
-
-            if (levelMap.size === 0) {
-                GlobalState.levelEntities.delete(
-                    getClientLevelScope(client)
-                );
+            
+            let isInstanceEmpty = true;
+            for (const other of GlobalState.sessionsByToken.values()) {
+                if (other !== client && getClientLevelScope(other) === getClientLevelScope(client)) {
+                    isInstanceEmpty = false;
+                    break;
+                }
+            }
+            if (isInstanceEmpty) {
+                GlobalState.levelEntities.delete(getClientLevelScope(client));
             }
         }
 
-        if (
-            client.playerSpawned &&
-            client.clientEntID > 0
-        ) {
-            removedEntityIds.add(client.clientEntID);
-        }
+        if (client.playerSpawned && client.clientEntID > 0) removedEntityIds.add(client.clientEntID);
 
         for (const entityId of removedEntityIds) {
-            EntityHandler.broadcastDestroyEntity(
-                levelName,
-                entityId,
-                client,
-                client.levelInstanceId,
-                removedEntityProps.get(entityId)
-            );
+            EntityHandler.broadcastDestroyEntity(levelName, entityId, client, client.levelInstanceId, removedEntityProps.get(entityId));
         }
-
         return Array.from(removedEntityIds);
     }
 
-    private static sendExistingPlayersToJoiner(joiner: Client): void {
-        EntityHandler.replayStartedDungeonRoomEventsToJoiner(joiner);
-        EntityHandler.scheduleExistingVisibleClientSpawnEntitiesToJoiner(joiner);
-
-        setTimeout(() => {
-            if (!joiner.playerSpawned || !joiner.currentLevel) return;
-            for (const other of GlobalState.sessionsByToken.values()) {
-                if (other === joiner) continue;
-                if (!other.playerSpawned || !areClientsInSameLevelScope(joiner, other)) continue;
-                if (other.userId && joiner.userId && other.userId === joiner.userId && other.character?.name === joiner.character?.name) continue;
-                if (!other.character || other.clientEntID <= 0) continue;
-                const otherProps = other.entities.get(other.clientEntID);
-                if (!otherProps) continue;
-                EntityHandler.sendEntity(joiner, Entity.fromCharacter(other.clientEntID, other.character, otherProps));
-                EntityHandler.sendOtherPlayerMountToJoiner(joiner, other);
-            }
-        }, 2500);
-    }
-
-    private static sendExistingVisibleClientSpawnEntitiesToJoiner(
-        joiner: Client
-    ): void {
-        if (!joiner.currentLevel) {
-            return;
-        }
-
-        const levelMap =
-            EntityHandler.getLevelMapForClient(joiner);
-
-        if (!levelMap) {
-            return;
-        }
-
-        const joinerPartyId =
-            getPartyIdForClient(joiner);
+    private static sendExistingVisibleClientSpawnEntitiesToJoiner(joiner: Client): void {
+        if (!joiner.currentLevel) return;
+        const levelMap = EntityHandler.getLevelMapForClient(joiner);
+        if (!levelMap) return;
 
         for (const [entityId, entityProps] of levelMap.entries()) {
+            if (entityId <= 0 || entityProps?.isPlayer || !entityProps?.clientSpawned) continue;
+            if (joiner.knownEntityIds.has(entityId)) continue;
+            if (EntityHandler.isEntityDead(entityProps)) continue;
 
-            if (
-                entityId <= 0 ||
-                entityProps?.isPlayer ||
-                !entityProps?.clientSpawned
-            ) {
-                continue;
-            }
-
-            const ownerPartyId = Number(
-                entityProps?.ownerPartyId ?? 0
-            );
-
-            if (
-                joinerPartyId > 0 &&
-                ownerPartyId > 0 &&
-                ownerPartyId !== joinerPartyId
-            ) {
-                continue;
-            }
-
-            if (
-                joiner.knownEntityIds.has(entityId)
-            ) {
-                continue;
-            }
-
-            if (
-                EntityHandler.isEntityDead(entityProps)
-            ) {
-                continue;
-            }
-
-            const safeSnapshot = {
-                ...entityProps,
-                summonerId: 0,
-                powerId: 0
-            };
-
-            EntityHandler.sendEntity(
-                joiner,
-                safeSnapshot
-            );
+            const safeSnapshot = { ...entityProps, summonerId: 0, powerId: 0 };
+            EntityHandler.sendEntity(joiner, safeSnapshot);
         }
     }
 
